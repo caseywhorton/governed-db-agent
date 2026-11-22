@@ -81,12 +81,17 @@ def _settings() -> dict:
 def _connect():
     import psycopg  # imported here so the SQLite backend never needs it
 
-    return psycopg.connect(
+    conn = psycopg.connect(
         **_settings(),
         connect_timeout=5,
         options=f"-c statement_timeout={int(TIMEOUT_SECONDS * 1000)} "
         "-c default_transaction_read_only=on",
     )
+    # Open every transaction as BEGIN READ ONLY. The server-side default above can be
+    # switched off by a query (SELECT set_config('default_transaction_read_only', 'off', ...)),
+    # an explicit READ ONLY transaction cannot. Writes opt in with SET TRANSACTION READ WRITE.
+    conn.read_only = True
+    return conn
 
 
 def _get_conn():
@@ -115,16 +120,35 @@ def _plain(value):
     return value
 
 
+def _allowed_columns(table: str) -> list:
+    """Columns of a public table that the agent role may read, in table order.
+
+    information_schema.columns only lists columns the current role has a privilege on, so
+    this is what Postgres itself says is allowed; nothing is copied from policy.py."""
+    try:
+        conn = _get_conn()
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s ORDER BY ordinal_position",
+            (table,),
+        ).fetchall()
+        conn.rollback()
+        return [r[0] for r in rows]
+    except Exception:
+        return []
+
+
 def _restricted_hint(message: str) -> str:
-    """Name the restricted columns for the table in 'permission denied for table X'."""
+    """Explain 'permission denied for table X' without naming the restricted columns."""
     table = message.rsplit("table ", 1)[-1].strip().split()[0] if "table " in message else ""
-    restricted = sorted(policy.restricted_columns(table)) if table else []
-    if restricted:
+    if table and policy.restricted_columns(table):
+        allowed = _allowed_columns(table)
+        listing = f" Allowed columns: {', '.join(allowed)}." if allowed else ""
         return (
             f"The database refused this statement: it touches restricted personal data in "
-            f"'{table}' ({', '.join(restricted)}). Restricted columns can't be read, filtered "
-            f"on, joined on or copied, and SELECT * fails on tables that have them. Name "
-            f"the allowed columns instead."
+            f"'{table}'.{listing} Restricted columns can't be read, filtered on, joined on "
+            f"or copied, and SELECT * fails on tables that have them. Name the allowed "
+            f"columns instead."
         )
     return (
         "The database refused this statement: you don't have permission for something it "
@@ -296,6 +320,19 @@ def _run_write(sql: str) -> dict:
     cur = conn.execute(sql)
     rows_affected = cur.rowcount
     cur.close()
+
+    insert_match = _INSERT_RE.match(_blank_literals(sql))
+    if insert_match and "." not in insert_match.group(1):
+        # An unqualified INSERT goes wherever the search_path finds the name first, and a
+        # session temp table always comes first. Ask Postgres, so the row count and the
+        # personal-data scan below look at the table that was really written.
+        found_in = conn.execute(
+            "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = to_regclass(%s)",
+            (table,),
+        ).fetchone()
+        if found_in and found_in[0].startswith("pg_temp"):
+            schema = "pg_temp"
 
     fq = pgsql.SQL("{}.{}").format(pgsql.Identifier(schema), pgsql.Identifier(table))
     shown = table if schema == "pg_temp" else f"{schema}.{table}"

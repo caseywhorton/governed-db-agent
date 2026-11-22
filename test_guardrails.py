@@ -18,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 
+os.environ["DB_BACKEND"] = "sqlite"  # these tests are for the SQLite backend; see test_guardrails_pg.py
 os.environ.setdefault("LANGFUSE_TRACING_ENABLED", "false")  # don't send test traces
 # Dummy keys. Tracing is off, so nothing is sent; they only stop Langfuse printing a
 # "client initialized without public_key" notice (in Docker and CI there is no .env).
@@ -33,6 +34,12 @@ import policy  # noqa: E402
 import setup_db  # noqa: E402
 import sql_session  # noqa: E402
 import tools  # noqa: E402
+
+if tools._BACKEND != "sqlite":
+    raise ImportError(
+        "tools was imported with the Postgres backend (test_guardrails_pg loaded first?). "
+        "Run this file on its own: python -m unittest test_guardrails"
+    )
 
 _tmp = None
 _orig_cwd = None
