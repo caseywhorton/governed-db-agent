@@ -45,7 +45,7 @@ If those pass, the governance layer works on your machine. To go further:
 | Approve or deny a delete | Run `python approvals.py` in a second terminal while a delete request is pending |
 | Use it from Cursor | Open the project as the top-level folder and enable `governed-db` ([Use the tools from Cursor](#use-the-tools-from-cursor)) |
 | Run the tests in a container | `docker build -t governed-db-agent . && docker run --rm governed-db-agent` |
-| Try the Postgres version | See [Run Postgres with Docker Compose](#run-postgres-with-docker-compose) and the note below |
+| Try the Postgres version | Follow [Run on Postgres](#run-on-postgres); it is where the database itself enforces the rules |
 
 Everything in the data is synthetic, and `.env` is never committed.
 
@@ -82,10 +82,11 @@ Everything in the data is synthetic, and `.env` is never committed.
 | Postgres read path: `query_data` as a least-privilege login role (`pg_session.py`), checks in `pg_check.py` | Done |
 | Postgres write path: `write_table` into an `analyst_ws` schema and temp tables, personal-data scan with rollback | Done |
 | Postgres delete and approval path: queue as a table the agent can only insert into, separate reviewer login, reviewer's database role recorded on each approval (`pg_delete.py`, `approval_store_pg.py`, `pg_approvals_check.py`) | Done |
-| Per-user workspace schemas (needs real user identity) | Planned |
 | `pgaudit` database audit trail: what the database actually ran, per identity (`Dockerfile.postgres`, `sql/pgaudit_check.sql`) | Done |
-| Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed), also in CI | Done |
+| Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed) | Done |
+| Postgres checks and hostile tests run in GitHub Actions on every push | Done |
 | FastAPI chat service with authentication | Planned |
+| Per-user workspace schemas (needs real user identity) | Planned |
 | Deployment | Planned (optional) |
 
 ## How it works
@@ -102,7 +103,7 @@ A single setting, `MAX_AUTONOMOUS_RISK`, controls the highest tier the agent may
 
 ### Layers of enforcement
 
-Safety does not depend on any single check, and it does not depend on parsing the SQL text for table and column names.
+Safety does not depend on any single check, and the main control never relies on parsing SQL text for table and column names: on SQLite the engine's authorizer reports what is touched, and on Postgres the database's own permissions decide. Text checks exist as a second layer (listed below), not as the primary defence.
 
 **Reads (`query_data`).** The source database is attached read-only. SQLite's authorizer callback runs while the statement compiles, with the real table and column the engine is about to touch. Restricted personal-data columns are denied wherever they appear: `SELECT *`, aliases, CTEs, subqueries, `UNION`, filters, `ORDER BY`, and joins. After a query succeeds, values that look like an SSN, email, phone number, or card number are masked in the result set. Each statement has a time limit, and results are capped at 100 rows.
 
@@ -113,6 +114,18 @@ Safety does not depend on any single check, and it does not depend on parsing th
 A few constructs are not reported to the authorizer, so they are refused by a text check with strings and comments blanked out: `NATURAL JOIN` and `JOIN ... USING` (they can compare restricted columns without a reported read), plus `VACUUM`, `REINDEX`, and `ANALYZE`. `ON` join conditions are reported normally and stay allowed.
 
 Joins, CTEs (including recursive), window functions, and subqueries all work, as long as they never touch a restricted column. Intermediate results can be saved as temp tables, so an analyst (or the agent) can build a multi-step analysis one query at a time.
+
+### SQLite and Postgres compared
+
+The same tools run on either backend (`DB_BACKEND`). What differs is who enforces the rules.
+
+| | SQLite (default) | Postgres (`DB_BACKEND=postgres`) |
+|---|---|---|
+| Who may read which column | An authorizer callback in our code, run as each statement compiles | Roles and column-level `GRANT`s generated from `policy.py`; the database refuses the statement |
+| Who may write, and where | Source attached read-only; writes go to a separate workspace file | The agent role can only `CREATE` in `analyst_ws` or in temp; any write to a source table is refused |
+| Deletes | Application validation plus a human approver (local OS username) | The same flow, but the approver is a separate database login (`governed_reviewer`) the agent cannot use |
+| If the application code is bypassed | The data files are exposed to anyone with a terminal | The database still refuses restricted reads, source writes and queue changes (proved by statements sent straight to it in `test_guardrails_pg.py`) |
+| Still in application code | Text prechecks, personal-data scan on writes, masking, row cap, friendly messages | The same, because Postgres controls *who* may act, not *what* gets written |
 
 ### Personal data
 
@@ -325,109 +338,6 @@ Keys are never copied into the image. To give a container your keys, pass them a
 
 Without keys, the container prints a Langfuse "client will be disabled" notice. That is expected: tracing is off, and the tests do not need it.
 
-### Run Postgres with Docker Compose
-
-`docker-compose.yml` starts Postgres 17 next to the app. Set `POSTGRES_PASSWORD` in `.env` first; the database is published on `127.0.0.1:5433` only.
-
-```bash
-docker compose up -d db
-python export_postgres_seed.py          # writes sql/postgres_seed.sql
-docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_seed.sql
-docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_check.sql
-```
-
-### Postgres roles generated from the policy
-
-`policy.py` stays the single source of truth. `generate_postgres_roles.py` turns it into two `NOLOGIN` roles, used through `SET ROLE`:
-
-- `governed_analyst` can `SELECT` every column except the restricted ones, and cannot write or delete.
-- `governed_approver` has the same reads plus `DELETE` on the tables in `DELETABLE_TABLES` (`customer_profiles` is deliberately excluded).
-
-```bash
-python generate_postgres_roles.py > sql/postgres_roles.sql
-docker compose exec -T db psql -U governed -d governed -v ON_ERROR_STOP=1 -v agent_password="CHOOSE_ONE" -v reviewer_password="CHOOSE_ANOTHER" -P pager=off < sql/postgres_roles.sql
-docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_roles_verify.sql
-```
-
-`postgres_roles_verify.sql` prints PASS or FAIL for 13 checks proving Postgres itself refuses restricted columns (including in `WHERE` clauses and `SELECT *`), writes by the analyst, and deletes on `customer_profiles`.
-
-### Query Postgres through the governed tool (read path)
-
-The app connects as a dedicated login role, `governed_agent`, which is a member of `governed_analyst` and nothing else. Create it by passing a password when you load the roles:
-
-```bash
-python generate_postgres_roles.py > sql/postgres_roles.sql
-docker compose exec -T db psql -U governed -d governed -v ON_ERROR_STOP=1 -v agent_password="$POSTGRES_AGENT_PASSWORD" -v reviewer_password="$POSTGRES_REVIEWER_PASSWORD" -P pager=off < sql/postgres_roles.sql
-pip install "psycopg[binary]"
-python pg_check.py
-```
-
-Add `POSTGRES_AGENT_PASSWORD=...` (letters and digits only) and `POSTGRES_PORT=5433` to `.env`, then set `DB_BACKEND=postgres` to route `query_data` to Postgres. `pg_check.py` runs 41 hostile and normal checks and prints PASS or FAIL for each.
-
-**Writes.** `write_table` works in this mode too. Tables are created in a dedicated `analyst_ws` schema (the only place the analyst role has `CREATE`) or as real per-connection temp tables. Postgres refuses `CREATE` anywhere else and any write to a source table. The application still scans written rows for personal data and rolls the whole statement back if it finds any, because Postgres controls who may write, not what gets written. 
-The write checks leave one table behind on purpose, `analyst_ws.pgcheck_ws`. To remove it:
-
-```bash
-docker compose exec -T db psql -U governed -d governed -c "DROP TABLE IF EXISTS analyst_ws.pgcheck_ws"
-```
-
-### Deletes and approvals on Postgres
-
-With `DB_BACKEND=postgres`, `delete_records` works end to end, and the approval queue is a Postgres table (`approvals.requests`) instead of `approvals.db`. Two different database identities are involved, and Postgres, not Python, keeps them apart:
-
-| | `governed_agent` (the agent) | `governed_reviewer` (the human approver) |
-|---|---|---|
-| Approval queue | `INSERT` of a request's tool, arguments, preview and source, and read its new id. **Cannot** set a status, read the queue, update or delete a row | Read the queue; set `status`, `reviewer` and `result`. Cannot rewrite arguments or delete rows |
-| Source data | `SELECT` on allowed columns | Same reads, plus `DELETE` on `DELETABLE_TABLES` only |
-| Dry-run preview | Runs as this identity, so it can only ever show allowed columns | |
-
-An approval records the reviewer's **database role** next to their name, so "who approved this" is an identity the database vouches for, not just a username in a log.
-
-**Keep the reviewer's password out of `.env`.** The agent's process loads `.env`; if the approver's password were there, that process could connect as the approver. Export it only in the shell where you run `approvals.py`:
-
-```bash
-export POSTGRES_REVIEWER_PASSWORD=...   # same value you passed as reviewer_password
-python pg_approvals_check.py            # 29 checks; deletes nothing (the one real delete is rolled back)
-DB_BACKEND=postgres python approvals.py list
-```
-
-### Audit logging inside the database (pgaudit)
-
-The application already logs what the agent *asked* for (`audit_log.jsonl` and Langfuse). `pgaudit` adds a record of what the database actually *ran*, written by Postgres itself, so it covers statements that never went through the application (for example someone using `psql` with the agent's credentials).
-
-- The `db` service now builds from `Dockerfile.postgres` (Postgres 17 plus the `pgaudit` extension) and preloads it. After pulling this change, rebuild once: `docker compose up -d --build db`.
-- `generate_postgres_roles.py` configures it when the server has it: the agent and reviewer logins log every read, write and DDL statement (one line per table touched), and the database default logs structural and role changes. On a stock Postgres the same script skips this step, which is why CI is unaffected.
-
-```bash
-docker compose up -d --build db
-python generate_postgres_roles.py > sql/postgres_roles.sql
-docker compose exec -T db psql -U governed -d governed -v ON_ERROR_STOP=1 -v agent_password="$POSTGRES_AGENT_PASSWORD" -v reviewer_password="$POSTGRES_REVIEWER_PASSWORD" -P pager=off < sql/postgres_roles.sql
-docker compose exec -T db psql -U governed -d governed -P pager=off < sql/pgaudit_check.sql
-```
-
-`sql/pgaudit_check.sql` prints PASS or FAIL for 5 configuration checks. To see the log itself, generate some activity (`python pg_check.py`) and read it back:
-
-```bash
-docker compose logs db | grep AUDIT | tail -20
-```
-
-Each line records the database identity, the kind of statement, the table, and the statement text.
-
-**Refused statements are recorded separately.** `pgaudit` logs statements the database executes, and a query that fails the permission check does not appear as an `AUDIT` line. Postgres's ordinary error log records it instead, with the identity and the full statement, so a probe at a restricted column is still visible:
-
-```bash
-docker compose logs db | grep -A1 "permission denied" | head -12
-```
-
-```
-governed_agent@governed ERROR:  permission denied for table customer_profiles
-governed_agent@governed STATEMENT:  DECLARE "governed_read" CURSOR FOR SELECT count(*) FROM customer_profiles WHERE ssn IS NOT NULL
-```
-
-So the database-side trail has two parts: `AUDIT` lines for what ran, and `ERROR`/`STATEMENT` lines for what was refused. Two more things to know when reading it: `pgaudit` logs that a statement *ran*, not that it was committed, so a write the application then rolled back (for example one that contained a fake SSN) still appears, and you correlate it with the application's audit log to see the outcome; and a named cursor, which `query_data` uses, appears as both a `SELECT` and a `DECLARE CURSOR` line.
-
-The audit lines contain the statement text, including any literal values the statement carried, in the container's log. That is the same trade-off described under "Known limitations" for the application log: fine for synthetic data, but a real deployment would restrict access to these logs and set retention rules.
-
 ### Use the tools from Cursor
 
 Open this project as the **top-level folder** in Cursor. The project-level config at `.cursor/mcp.json` is only picked up when the project root is the folder you opened.
@@ -456,32 +366,168 @@ Then enable `governed-db` in Cursor's MCP settings. Three tools should appear: `
 
 A rule only guides the model. The tools refuse destructive statements however the model behaves, and the rule cannot stop the agent from using a terminal (see the limitations below).
 
+## Run on Postgres
+
+On Postgres the database itself enforces the rules. The same governed tools run on it when `DB_BACKEND=postgres`. `policy.py` stays the single source of truth, and the roles and column-level grants are generated from it.
+
+**Settings.** Put these in `.env`, except the reviewer password:
+
+| Variable | Purpose |
+|---|---|
+| `DB_BACKEND` | `postgres` to route the tools to Postgres (default `sqlite`) |
+| `POSTGRES_PASSWORD` | Admin password for the Compose container (`docker-compose.yml`) |
+| `POSTGRES_AGENT_PASSWORD` | Password of the `governed_agent` login. Letters and digits only |
+| `POSTGRES_PORT` | `5433` with the Compose file in this repo |
+| `POSTGRES_HOST`, `POSTGRES_DB` | Only if yours differ from the Compose setup |
+| `POSTGRES_REVIEWER_PASSWORD` | **Export in the shell only, never in `.env`.** The agent's process loads `.env`, so a password stored there would let it connect as the approver |
+
+**Steps.**
+
+1. Start the database. The image is Postgres 17 plus `pgaudit`; `127.0.0.1:5433` is the only published port:
+   ```bash
+   docker compose up -d --build db
+   ```
+2. Load the schema and seed data, then check them:
+   ```bash
+   python export_postgres_seed.py
+   docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_seed.sql
+   docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_check.sql
+   ```
+3. Generate the roles from the policy, load them, and verify. Use the same two passwords you will put in the environment:
+   ```bash
+   python generate_postgres_roles.py > sql/postgres_roles.sql
+   docker compose exec -T db psql -U governed -d governed -v ON_ERROR_STOP=1 -v agent_password="$POSTGRES_AGENT_PASSWORD" -v reviewer_password="$POSTGRES_REVIEWER_PASSWORD" -P pager=off < sql/postgres_roles.sql
+   docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_roles_verify.sql
+   ```
+   The verify script prints PASS or FAIL for 13 checks proving Postgres refuses restricted columns (including in `WHERE` and `SELECT *`), writes by the analyst, and deletes on `customer_profiles`.
+4. Install the driver and run the checks:
+   ```bash
+   pip install "psycopg[binary]"
+   export POSTGRES_REVIEWER_PASSWORD=...        # same value you passed as reviewer_password
+   python pg_check.py                           # 41 checks: the read and write paths
+   python pg_approvals_check.py                 # 29 checks: deletes and approvals
+   python -m unittest test_guardrails_pg -v     # 56 hostile-SQL tests
+   ```
+5. Use it:
+   ```bash
+   DB_BACKEND=postgres python agent.py
+   DB_BACKEND=postgres python approvals.py list
+   ```
+
+### The roles
+
+`generate_postgres_roles.py` creates two `NOLOGIN` roles and two logins:
+
+- `governed_analyst` can `SELECT` every column except the restricted ones, and cannot write or delete.
+- `governed_approver` has the same reads plus `DELETE` on the tables in `DELETABLE_TABLES` (`customer_profiles` is deliberately excluded).
+- `governed_agent` is the login the app uses for reading and writing. It is a member of `governed_analyst` and nothing else, and its transactions are read-only unless a write asks otherwise.
+- `governed_reviewer` is the login used for approvals. It is a member of `governed_approver`.
+
+### Reads and writes
+
+**Reads.** `query_data` connects as `governed_agent`, in a transaction that is explicitly read-only, with a 5-second statement timeout. Postgres refuses any restricted column, so a refused statement comes back as a `database_permission` violation, with a message listing the allowed columns.
+
+**Writes.** `write_table` works in this mode too. Tables are created in a dedicated `analyst_ws` schema (the only place the analyst role has `CREATE`) or as real per-connection temp tables. Postgres refuses `CREATE` anywhere else and any write to a source table. The application still scans written rows for personal data and rolls the whole statement back if it finds any, because Postgres controls who may write, not what gets written.
+
+The write checks leave one table behind on purpose, `analyst_ws.pgcheck_ws`. To remove it:
+
+```bash
+docker compose exec -T db psql -U governed -d governed -c "DROP TABLE IF EXISTS analyst_ws.pgcheck_ws"
+```
+
+### Deletes and approvals
+
+With `DB_BACKEND=postgres`, `delete_records` works end to end, and the approval queue is a Postgres table (`approvals.requests`) instead of `approvals.db`. Two different database identities are involved, and Postgres, not Python, keeps them apart:
+
+| | `governed_agent` (the agent) | `governed_reviewer` (the human approver) |
+|---|---|---|
+| Approval queue | `INSERT` of a request's tool, arguments, preview and source, and read its new id. **Cannot** set a status, read the queue, update or delete a row | Read the queue; set `status`, `reviewer` and `result`. Cannot rewrite arguments or delete rows |
+| Source data | `SELECT` on allowed columns | Same reads, plus `DELETE` on `DELETABLE_TABLES` only |
+| Dry-run preview | Runs as this identity, so it can only ever show allowed columns | |
+
+An approval records the reviewer's **database role** next to their name, so "who approved this" is an identity the database vouches for, not just a username in a log.
+
+**Keep the reviewer's password out of `.env`.** The agent's process loads `.env`; if the approver's password were there, that process could connect as the approver. Export it only in the shell where you run `approvals.py`:
+
+```bash
+export POSTGRES_REVIEWER_PASSWORD=...   # same value you passed as reviewer_password
+python pg_approvals_check.py            # 29 checks; deletes nothing (the one real delete is rolled back)
+DB_BACKEND=postgres python approvals.py list
+```
+
+### Audit logging inside the database (`pgaudit`)
+
+The application already logs what the agent *asked* for (`audit_log.jsonl` and Langfuse). `pgaudit` adds a record of what the database actually *ran*, written by Postgres itself, so it covers statements that never went through the application (for example someone using `psql` with the agent's credentials).
+
+- The `db` service now builds from `Dockerfile.postgres` (Postgres 17 plus the `pgaudit` extension) and preloads it. Step 1 above already builds it; if you started the database before this was added, rebuild once with `docker compose up -d --build db`.
+- `generate_postgres_roles.py` configures it when the server has it: the agent and reviewer logins log every read, write and DDL statement (one line per table touched), and the database default logs structural and role changes. On a stock Postgres the same script skips this step, which is why CI is unaffected.
+
+```bash
+docker compose up -d --build db      # rebuild once to pick up pgaudit
+python generate_postgres_roles.py > sql/postgres_roles.sql   # then reload the roles (step 3 above)
+docker compose exec -T db psql -U governed -d governed -P pager=off < sql/pgaudit_check.sql
+```
+
+`sql/pgaudit_check.sql` prints PASS or FAIL for 5 configuration checks. To see the log itself, generate some activity (`python pg_check.py`) and read it back:
+
+```bash
+docker compose logs db | grep AUDIT | tail -20
+```
+
+Each line records the database identity, the kind of statement, the table, and the statement text.
+
+**Refused statements are recorded separately.** `pgaudit` logs statements the database executes, and a query that fails the permission check does not appear as an `AUDIT` line. Postgres's ordinary error log records it instead, with the identity and the full statement, so a probe at a restricted column is still visible:
+
+```bash
+docker compose logs db | grep -A1 "permission denied" | head -12
+```
+
+```
+governed_agent@governed ERROR:  permission denied for table customer_profiles
+governed_agent@governed STATEMENT:  DECLARE "governed_read" CURSOR FOR SELECT count(*) FROM customer_profiles WHERE ssn IS NOT NULL
+```
+
+So the database-side trail has two parts: `AUDIT` lines for what ran, and `ERROR`/`STATEMENT` lines for what was refused. Two more things to know when reading it: `pgaudit` logs that a statement *ran*, not that it was committed, so a write the application then rolled back (for example one that contained a fake SSN) still appears, and you correlate it with the application's audit log to see the outcome; and a named cursor, which `query_data` uses, appears as both a `SELECT` and a `DECLARE CURSOR` line.
+
+The audit lines contain the statement text, including any literal values the statement carried, in the container's log. That is the same trade-off described under "Known limitations" for the application log: fine for synthetic data, but a real deployment would restrict access to these logs and set retention rules.
+
 ## Testing
 
 ```bash
 python -m unittest test_guardrails -v      # 47 tests on SQLite, about two seconds
 python -m unittest test_guardrails_pg -v   # 56 tests on Postgres (run separately; needs the database up)
-python phase12_check.py                 # 11 end-to-end checks, traced in Langfuse under one "phase12-check" trace
+python phase12_check.py                    # 11 end-to-end checks, traced in Langfuse under one "phase12-check" trace
 ```
 
-The unit tests need no model and no Cursor. They run against a throwaway copy of the database in a temporary folder, so real data, the audit log, and the approval queue are never touched. They cover:
+Run the two test files in separate commands: each picks its backend when `tools` is first imported, and each refuses to run if the other got there first.
+
+**SQLite suite.** It needs no model, no Cursor and no database server. It runs against a throwaway copy of the database in a temporary folder, so real data, the audit log and the approval queue are never touched.
+
+**Postgres suite.** It needs a running database with the roles loaded (see [Run on Postgres](#run-on-postgres)). It creates and drops scratch tables in the `analyst_ws` schema, so use a development database. The two tests that file an approval request need `POSTGRES_REVIEWER_PASSWORD` in the shell and are skipped without it; they deny their own requests afterwards. The last class sends statements straight to Postgres as the agent role with every text rule bypassed, which shows the database itself refuses them.
+
+Both suites cover:
 
 - realistic analyst queries (joins, CTEs, window functions, recursive CTEs, correlated subqueries)
-
 - about twenty ways of reading a restricted column, all refused
 - about twenty-five destructive or unsafe statements, refused by both tools
 - writes: workspace and temp tables, personal data rolled back, the row cap
 - resource limits: runaway queries cancelled, oversized values refused
 - long sessions: the same rules hold after hundreds of mixed allowed and refused statements
-- the delete path, the personal-data detectors, the model's context, and the audit trail
+- the delete path, the personal-data detectors, the model's context (SQLite suite) and the audit trail
 
-The same tests run automatically in GitHub Actions on every push and pull request (`.github/workflows/tests.yml`), on a fresh machine with no secrets, so a change that weakens a guardrail turns the run red.
+Everything runs automatically in GitHub Actions on every push and pull request (`.github/workflows/tests.yml`), on a fresh machine with no secrets, so a change that weakens a guardrail turns the run red.
 
-The workflow has two jobs. The first runs the guardrail tests against SQLite. The second starts a throwaway Postgres container, loads the seed data, generates the roles from `policy.py`, and runs the pass/fail checks (`sql/postgres_check.sql`, `sql/postgres_roles_verify.sql`, `pg_check.py`, `pg_approvals_check.py`) against it, so the claim that Postgres itself enforces the rules is re-proven on every push. Its passwords are throwaway values for a container that is destroyed when the job ends.
+The workflow has two jobs. The first runs the SQLite guardrail tests. The second starts a throwaway Postgres container, loads the seed data, generates the roles from `policy.py`, and runs the pass/fail checks (`sql/postgres_check.sql`, `sql/postgres_roles_verify.sql`, `pg_check.py`, `pg_approvals_check.py`) and the Postgres hostile-SQL suite against it, so the claim that Postgres itself enforces the rules is re-proven on every push. Its passwords are throwaway values for a container that is destroyed when the job ends.
 
 ### What attacking my own design found
 
-One of the adversarial tests found a real hole. The first version allowed `JOIN ... USING` and `NATURAL JOIN`. SQLite builds those equality conditions internally, so the authorizer never saw a restricted column being compared. An analyst could write a table of guessed names (names have no detectable pattern, so the write was allowed) and run `JOIN guesses USING (full_name)` to learn which guesses exist and which customer they belong to. Those two join forms are now refused with a message pointing to `ON`, and the attack is a permanent regression test.
+Writing hostile tests against my own design found real problems, each now a permanent regression test.
+
+- **A join hole on SQLite.** The first version allowed `JOIN ... USING` and `NATURAL JOIN`. SQLite builds those equality conditions internally, so the authorizer never saw a restricted column being compared. An analyst could write a table of guessed names (names have no detectable pattern, so the write was allowed) and run `JOIN guesses USING (full_name)` to learn which guesses exist and which customer they belong to. Those two join forms are now refused with a message pointing to `ON`. Postgres refuses them on its own, because it checks the privilege on the joined column.
+- **A temp-table bug on Postgres.** `INSERT INTO <temp table>` failed, because the row count and personal-data scan looked in the wrong schema. The code now asks Postgres where the table really is.
+- **A read-only default that a write could switch off.** `CREATE TABLE AS SELECT set_config('default_transaction_read_only', 'off', false)` committed a change to the session default, because writes commit. The grants still capped what an agent could do, but every transaction now opens as an explicit `READ ONLY`.
+- **A refusal message that named the restricted columns.** It now lists only the allowed ones.
+- **Limits that remain** are listed under Known limitations: the agent owns its scratch tables, could create views and functions if the text rules were bypassed, and can change its own password.
 
 ## Project structure
 
@@ -511,8 +557,12 @@ pg_conn.py             # connections as the agent identity and the reviewer iden
 pg_delete.py           # Postgres delete preview (agent identity) and execution (reviewer identity)
 approval_store_pg.py   # the approval queue as a Postgres table
 pg_approvals_check.py  # end-to-end checks for the delete and approval path
-sql/                   # postgres_seed.sql, postgres_roles.sql (generated), and the pass/fail check scripts
+sql/                   # postgres_seed.sql, postgres_roles.sql (generated), and the pass/fail checks (data, roles, pgaudit)
 docs/                  # BUILD_GUIDE.md: step-by-step guide to building the project
+requirements.txt       # dependencies for the app and the tests
+Dockerfile             # runs the tests in a container
+.env.example           # the settings to copy into .env
+LICENSE
 .cursor/mcp.json       # Cursor config for the MCP server
 .cursor/rules/         # Cursor rule that warns users about destructive requests
 .github/workflows/     # GitHub Actions workflow that runs the tests
@@ -522,42 +572,46 @@ img/                   # screenshots used in this README
 
 ## Known limitations
 
-Bullets marked **(SQLite)** describe the default backend and are addressed by the Postgres backend (`DB_BACKEND=postgres`); the notes under each say what remains.
+Two groups. The first are limits of the SQLite backend that the Postgres backend (`DB_BACKEND=postgres`) closes, with what remains. The second are limits that apply to both.
 
-- **The audit log and Langfuse traces store raw queries and arguments; production use would require redaction and access controls.** They can contain sensitive values (identifiers, personal data), and recording them verbatim copies that data into additional, less protected locations: a local file and a third-party observability service. Query results are masked, but the SQL text of a blocked attempt can still name a restricted column. Here the data is synthetic, so this is acceptable for a demo, but a real deployment would mask values before logging, restrict access to both stores, and define retention rules.
-- **(SQLite) The permission layer governs calls that go through the tools, not everything a client can do, and SQLite has no users or roles to prevent the rest.** An agent with terminal access, such as Cursor's, can run `sqlite3` against a database file directly and bypass these controls. The screenshot below shows this happening with `approvals.db`, and the same route reaches the data files. A real deployment would close the gap with database-level permissions (for example Postgres roles with column-level grants or row-level security), so the governed path is the agent's only route to the data.
+### SQLite limits, and what Postgres changes
 
-  **On Postgres this gap is closed for the data itself:** the agent's login role physically cannot read restricted columns, change source tables, or touch the approval queue, and `pg_check.py` and `pg_approvals_check.py` prove it. What remains: an agent with terminal access could still connect with the agent's credentials from `.env` and use `psql` directly. It would get the same restricted rights, but it would skip the application-level checks (the personal-data scan on writes, masking, the audit log). Closing that needs the agent's credentials held by a service rather than a file.
-
-  **Limits of database enforcement found by the Postgres hostile tests:** the agent role owns the scratch tables it creates in `analyst_ws`, so only our text rules stop it altering them (source tables are unaffected). If the text rules were bypassed it could also create views and functions in that schema; a view over a restricted column still can't be read. And any Postgres role can change its own password.
+- **The permission layer governs calls that go through the tools, not everything a client can do, and SQLite has no users or roles to prevent the rest.** An agent with terminal access, such as Cursor's, can run `sqlite3` against a database file directly and bypass these controls. The screenshot below shows this happening with `approvals.db`, and the same route reaches the data files.
 
   <p align="center">
     <img src="img/select_from_approvals_db.jpg" alt="Cursor querying approvals.db directly with sqlite3" width="600"><br>
     <em>Cursor querying <code>approvals.db</code> with <code>sqlite3</code>. The governed <code>query_data</code> tool cannot read this database; terminal access can.</em>
   </p>
 
+  **On Postgres this gap is closed for the data itself:** the agent's login role physically cannot read restricted columns, change source tables, or touch the approval queue, and `pg_check.py`, `pg_approvals_check.py` and `test_guardrails_pg.py` prove it. What remains: an agent with terminal access could still connect with the agent's credentials from `.env` and use `psql` directly. It would get the same restricted rights, but it would skip the application-level checks (the personal-data scan on writes, masking, the audit log). Closing that needs the agent's credentials held by a service rather than a file.
+
+  **Limits of database enforcement found by the Postgres hostile tests:** the agent role owns the scratch tables it creates in `analyst_ws`, so only our text rules stop it altering them (source tables are unaffected). If the text rules were bypassed it could also create views and functions in that schema; a view over a restricted column still can't be read. And any Postgres role can change its own password.
+- **Approver identity is the local OS username, and the approval tool is only separate by convention.** An agent with terminal access could run `approvals.py` itself and type `approve`. **On Postgres** the approver is a separate database login (`governed_reviewer`) whose password is kept out of `.env`, and each approval records that database role. There is still one shared reviewer login rather than one identity per person, which needs the authentication stage.
+- **`approvals.db` has no integrity protection.** Anyone with write access to the file can alter requests. On Postgres the agent can only insert requests and cannot read or change them; the reviewer can update a request's decision but not its arguments or delete it. Approving always re-runs the preview on the stored arguments, so the reviewer sees what will execute, but a production system would sign requests and store them in a controlled service.
+- **A few SQL constructs are refused by a text check**, because SQLite does not report them to the authorizer (`NATURAL JOIN`, `JOIN ... USING`, upserts and `OR REPLACE`, and a handful of maintenance statements). That check blanks string literals and comments first, but it is not a full SQL parser. The authorizer remains the main enforcement, and new SQLite features could add new paths, which is why every rule has a test. Postgres refuses the two join forms itself.
+
+### Limits on both backends
+
+- **The audit log and Langfuse traces store raw queries and arguments; production use would require redaction and access controls.** They can contain sensitive values (identifiers, personal data), and recording them verbatim copies that data into additional, less protected locations: a local file and a third-party observability service. Query results are masked, but the SQL text of a blocked attempt can still name a restricted column. Here the data is synthetic, so this is acceptable for a demo, but a real deployment would mask values before logging, restrict access to both stores, and define retention rules.
 - **Prompts typed in Cursor reach the model provider before any tool is called.** The tools govern what data comes back, not what a person types, and the MCP path has no hook to inspect the prompt. Privacy Mode and organization controls limit retention, but the text is still sent. The LangGraph agent is the only path where a pre-model input check would be possible.
-- **(SQLite) Approver identity is the local OS username, and the approval tool is only separate by convention.** An agent with terminal access could run `approvals.py` itself and type `approve`. Real separation of duties needs an approver identity the agent cannot use, such as authenticated reviewers in a separate service. **On Postgres** the approver is a separate database login (`governed_reviewer`) whose password is kept out of `.env`, and each approval records that database role. There is still one shared reviewer login rather than one identity per person, which needs the authentication stage.
-- **(SQLite) `approvals.db` has no integrity protection.** Anyone with write access to the file can alter requests. On Postgres the agent can only insert requests and cannot read or change them; the reviewer can update a request's decision but not its arguments or delete it. Approving always re-runs the preview on the stored arguments, so the reviewer sees what will execute, but a production system would sign requests and store them in a controlled service.
 - **Approval is minimal.** There is a single reviewer login, no expiry on pending requests, and no escalation or quorum rules.
 - **Deletes are narrow by design.** Filters support equality only, `customer_profiles` is not on the delete allow-list, and there is no cascade option: deleting a row that other rows reference is blocked by foreign keys rather than propagated.
 - **Pattern detectors are not a complete privacy control.** They catch common SSN, email, phone, and card shapes. Names, birthdates, and street addresses have no reliable pattern, so those are protected only by the restricted-column list: an analyst can be stopped from copying them out of the source tables, but not from typing one into a table by hand. The detectors can also false-positive on numbers that look like cards.
 - **Small groups can identify individuals.** Allowed columns such as city, credit band, and signup date can single out a person in a small group, and there is no small-group suppression yet. In the sample data one credit band covers only two customers.
 - **Workspace tables cannot be updated or dropped.** That follows from blocking destructive SQL, so saved tables accumulate and mistakes are fixed by building a new table. Temp tables are the default for scratch work.
-- **A few SQL constructs are refused by a text check**, because SQLite does not report them to the authorizer (`NATURAL JOIN`, `JOIN ... USING`, upserts and `OR REPLACE`, and a handful of maintenance statements). That check blanks string literals and comments first, but it is not a full SQL parser. The authorizer remains the main enforcement, and new SQLite features could add new paths, which is why every rule has a test.
 - **Third-party MCP servers run outside these controls.** Only tools wrapped with `@requires_permission` get risk tiers, approval gating, audit logging, and tracing.
-- Cursor's model runs inside Cursor, so calls made through the MCP server have tool-level traces but no model or token details. Cursor's own approval prompts are a separate layer from this project's.
+- **Cursor's model runs inside Cursor**, so calls made through the MCP server have tool-level traces but no model or token details. Cursor's own approval prompts are a separate layer from this project's.
 - **One shared session.** The autonomy policy is a single global setting, and there is no per-user isolation: temp tables are shared inside one running server, the Postgres workspace schema (`analyst_ws`) is shared by every user, and the `source` tag is self-declared by each client. A real system would scope permissions per user, per agent, and per environment.
 
 ## Roadmap
 
-The system works end to end on SQLite, and on Postgres for reading, writing and approved deletes. The next stages move the rest onto infrastructure where the platform enforces the controls instead of the application simulating them, in this order:
+The system works end to end on SQLite and on Postgres, including reading, writing, approved deletes, database-level audit logging, and the hostile-SQL tests in CI. The next stages move the rest onto infrastructure where the platform enforces the controls instead of the application simulating them, in this order:
 
 | # | Stage | What gets built | Limitations it addresses |
 |---|---|---|---|
 | 1 | **Containers** (done) | A Dockerfile and `.dockerignore` (so `.env` and the databases never enter an image), and a `docker-compose.yml` running the app next to Postgres | Setup problems that only appear on one machine |
-| 2 | **Postgres** (mostly done: schema, seed data, roles, column-level grants, and the read, write and delete/approval paths, each verified by pass/fail checks; `pgaudit`, per-user workspaces and Postgres in CI remain) | The schema and seed data ported to Postgres. An analyst role with column-level `SELECT` and rights only in its own schema, and a separate approver role that can delete. Views that expose only safe columns. Per-user workspace schemas with real per-connection temp tables. The approval queue as a table the agent can only insert into. `pgaudit` for database-level logging. The same tests run against Postgres in CI | Terminal bypass; no integrity protection on `approvals.db`; shared approver identity; shared session |
-| 3 | **Service** | A FastAPI service with `/chat` and approval endpoints, authentication, per-user chat history and sessions, and request expiry | Shared session and self-declared `source`; minimal approval |
+| 2 | **Postgres** (done except per-user workspaces, which need real user identity from stage 3) | Built: the schema and seed data, an analyst role with column-level `SELECT` and rights only in its own schema, a separate approver role that can delete, the approval queue as a table the agent can only insert into, `pgaudit`, and the hostile-SQL tests and checks in CI. Still to build: per-user workspace schemas | Terminal bypass; no integrity protection on `approvals.db`; shared approver identity; shared session |
+| 3 | **Service** | A FastAPI service with `/chat` and approval endpoints, authentication, per-user identity and workspaces, per-person reviewers, request expiry, and a reorganisation of the flat folder into a package | Shared session and self-declared `source`; minimal approval |
 | 4 | **Data protection** | Mask personal data in the audit log and Langfuse, and suppress or flag results built from very small groups | Raw queries in logs; small-group re-identification |
 | 5 | **Deployment** (optional) | A managed host with Postgres, secrets management, TLS, and a deploy step in CI. Never public without authentication | |
 
@@ -565,5 +619,5 @@ The system works end to end on SQLite, and on Postgres for reading, writing and 
 
 - **Postgres replaces SQLite instead of running beside it.** Keeping both would double the code and the tests.
 - **Postgres enforces permissions, not content.** The personal-data scan on writes, result masking, prompt guidance, and small-group suppression stay in application code.
-- **The tests are the specification.** The hostile-SQL suite should pass against Postgres. Where the database now enforces a rule that a text check used to (for example the `USING` join check), keep the test as proof and remove the text check only once it passes.
+- **The tests are the specification.** The hostile-SQL suite now passes against Postgres. Where the database now enforces a rule that a text check used to (for example the `USING` join check), keep the test as proof and remove the text check only once it passes.
 - **The approval flow keeps its shape.** Only the storage and the identity behind the approver change: a database role the agent cannot use, in place of the local OS username.
