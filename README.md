@@ -12,6 +12,7 @@ The governance layer around it is the point of the project.
 
 Giving an agent database access is easy. Giving it access safely is the hard part. This project explores a practical pattern:
 
+
 - Classify every tool by **risk level** (read, transform, destroy)
 - Enforce limits **in code**, not in a prompt the model could ignore
 - Restrict personal-data columns **in the database engine**, so aliases, CTEs, and `SELECT *` cannot hide them
