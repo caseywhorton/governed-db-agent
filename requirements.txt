@@ -6,3 +6,6 @@ langfuse==4.17.0
 python-dotenv==1.2.4
 fastmcp==4.1.0
 psycopg[binary]==3.3.9
+fastapi
+uvicorn
+httpx
