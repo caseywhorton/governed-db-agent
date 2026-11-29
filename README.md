@@ -332,7 +332,7 @@ The service puts the agent behind a login. Clients hold only an API token; the d
 pip install fastapi uvicorn httpx
 ALICE=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
 BOB=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
-export API_TOKENS="$ALICE:alice:analyst,$BOB:bob:approver"
+export API_TOKENS="${ALICE}:alice:analyst,${BOB}:bob:approver"
 uvicorn service.app:app --port 8000
 ```
 

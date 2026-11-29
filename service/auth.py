@@ -38,13 +38,17 @@ def load_tokens(spec) -> dict:
             "for example API_TOKENS=<token>:alice:analyst"
         )
     tokens = {}
-    for entry in spec.split(","):
+    for number, entry in enumerate(spec.split(","), start=1):
         entry = entry.strip()
         if not entry:
             continue
         parts = entry.split(":")
         if len(parts) != 3:
-            raise ValueError("Each API_TOKENS entry must look like token:user:role.")
+            # Say which entry and how many parts, never the entry itself: it holds a secret.
+            raise ValueError(
+                f"API_TOKENS entry {number} has {len(parts)} part(s) separated by ':'. "
+                "Each entry must look like token:user:role (exactly three parts)."
+            )
         token, name, role = (p.strip() for p in parts)
         if len(token) < MIN_TOKEN_LENGTH:
             raise ValueError(
