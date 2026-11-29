@@ -27,7 +27,26 @@ jobs:
       - name: Run the guardrail tests
         run: python -m unittest test_guardrails -v
 
-  # 2. Postgres itself enforces the rules. A throwaway Postgres container is started, loaded
+  # 2. The API service: login, /chat and user attribution. No model, no database, no keys.
+  #    The step fails if any test was skipped, so a missing dependency can't hide the HTTP tests.
+  service-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LANGFUSE_TRACING_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: pip install fastapi httpx langfuse python-dotenv
+      - name: Run the service tests
+        run: |
+          python -m unittest test_service -v 2>&1 | tee /tmp/service-tests.txt
+          ! grep -q "skipped" /tmp/service-tests.txt
+
+  # 3. Postgres itself enforces the rules. A throwaway Postgres container is started, loaded
   #    with the seed data and the roles generated from policy.py, and the pass/fail checks run
   #    against it. The passwords below are throwaway values for a container that is destroyed
   #    when the job ends; they protect nothing and are not secrets.

@@ -15,6 +15,8 @@ Calls return structured results instead of raising, so the agent can see what
 happened and respond to it rather than crashing.
 """
 
+import contextlib
+import contextvars
 import functools
 import json
 import time
@@ -59,6 +61,26 @@ def set_source(name: str) -> None:
 
 def get_source() -> str:
     return _source
+
+
+# Which person is making the current request. Unlike the source, this changes from request to
+# request inside one process (the API service), so it lives in a context variable: each
+# request, and the threads it starts, sees its own value. None outside the service.
+_user = contextvars.ContextVar("governed_user", default=None)
+
+
+def get_user():
+    return _user.get()
+
+
+@contextlib.contextmanager
+def acting_as(name: str):
+    """Attribute every tool call inside the block to this user (audit log and traces)."""
+    token = _user.set(name)
+    try:
+        yield
+    finally:
+        _user.reset(token)
 
 
 def log_event(entry: dict) -> None:
@@ -114,6 +136,7 @@ def _handle_high_risk(fn, risk, preview, args, kwargs, entry):
             "decision": "pending_approval",
             "request_id": request_id,
             "source": get_source(),
+            "user": get_user(),
         },
     )
     return {
@@ -153,6 +176,8 @@ def requires_permission(risk: Risk, preview=None):
                 "args": str(args)[:500],
                 "kwargs": str(kwargs)[:500],
             }
+            if get_user():
+                entry["user"] = get_user()
 
             if risk > MAX_AUTONOMOUS_RISK:
                 return _handle_high_risk(fn, risk, preview, args, kwargs, entry)
@@ -163,6 +188,7 @@ def requires_permission(risk: Risk, preview=None):
                     "risk": risk.name,
                     "decision": "allowed",
                     "source": get_source(),
+                    "user": get_user(),
                 }
             )
             result = fn(*args, **kwargs)

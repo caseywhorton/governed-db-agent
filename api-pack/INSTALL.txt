@@ -1,6 +1,0 @@
-Unzip into the repo root (it overwrites agent.py, permissions.py, .env.example, README.md and
-.github/workflows/tests.yml, and adds service/ and test_service.py). Then:
-
-  git diff
-
-and check the changes before committing.

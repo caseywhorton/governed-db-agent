@@ -10,6 +10,7 @@ Usage:
     python agent.py "your question here"     # runs your own question
 """
 
+import contextlib
 import os
 import sys
 
@@ -19,7 +20,7 @@ load_dotenv()  # loads ANTHROPIC_API_KEY and LANGFUSE_* before clients are creat
 
 from langchain_core.messages import HumanMessage, SystemMessage  # noqa: E402
 from langchain_core.tools import tool  # noqa: E402
-from langfuse import get_client  # noqa: E402
+from langfuse import get_client, propagate_attributes  # noqa: E402
 from langfuse.langchain import CallbackHandler  # noqa: E402
 from langgraph.graph import START, MessagesState, StateGraph  # noqa: E402
 from langgraph.prebuilt import ToolNode, tools_condition  # noqa: E402
@@ -136,13 +137,21 @@ def _text(content) -> str:
     )
 
 
-def ask(question: str) -> str:
+def run(question: str, user: str = None) -> dict:
+    """Run the agent on one question.
+
+    Returns {"answer": str, "tool_outputs": [str, ...]}: the final reply, and the raw text of
+    every tool result from this run (the API reads approval request ids from these).
+    `user`, if given, is attached to the Langfuse trace. The audit log gets the user from
+    permissions.acting_as(), which the caller sets.
+    """
     langfuse = get_client()
     handler = CallbackHandler()
+    attributes = propagate_attributes(user_id=user) if user else contextlib.nullcontext()
 
     # Wrapping the run in one span groups the LLM calls and the governed tool
     # calls into a single trace.
-    with langfuse.start_as_current_observation(
+    with attributes, langfuse.start_as_current_observation(
         as_type="span", name="agent-run"
     ) as span:
         result = graph.invoke(
@@ -152,7 +161,14 @@ def ask(question: str) -> str:
         answer = _text(result["messages"][-1].content)
         span.update(input=question, output=answer)
 
-    return answer
+    tool_outputs = [
+        _text(m.content) for m in result["messages"] if getattr(m, "type", "") == "tool"
+    ]
+    return {"answer": answer, "tool_outputs": tool_outputs}
+
+
+def ask(question: str) -> str:
+    return run(question)["answer"]
 
 
 if __name__ == "__main__":

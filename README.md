@@ -85,7 +85,8 @@ Everything in the data is synthetic, and `.env` is never committed.
 | `pgaudit` database audit trail: what the database actually ran, per identity (`Dockerfile.postgres`, `sql/pgaudit_check.sql`) | Done |
 | Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed) | Done |
 | Postgres checks and hostile tests run in GitHub Actions on every push | Done |
-| FastAPI chat service with authentication | Planned |
+| API service, stage 1: bearer-token login, `POST /chat`, every request attributed to a named user in the audit log and traces (`service/`, `test_service.py`) | Done |
+| API service, next stages: approval endpoints, per-user workspaces, per-person reviewers | Planned |
 | Per-user workspace schemas (needs real user identity) | Planned |
 | Deployment | Planned (optional) |
 
@@ -323,6 +324,31 @@ python agent.py "Delete all flagged transactions"
 python approvals.py list   # the delete shows up here as a pending request
 ```
 
+### Run the API service
+
+The service puts the agent behind a login. Clients hold only an API token; the database and model credentials stay on the server.
+
+```bash
+pip install fastapi uvicorn httpx
+ALICE=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
+BOB=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
+export API_TOKENS="$ALICE:alice:analyst,$BOB:bob:approver"
+uvicorn service.app:app --port 8000
+```
+
+In a second terminal, with the same two variables set:
+
+```bash
+curl -s localhost:8000/health
+curl -s localhost:8000/me -H "Authorization: Bearer $ALICE"
+curl -s -X POST localhost:8000/chat -H "Authorization: Bearer $ALICE" -H "Content-Type: application/json" -d '{"message": "How many customers are in each credit band?"}'
+tail -2 audit_log.jsonl
+```
+
+The reply carries the answer and any `pending_approvals` request ids, and each audit entry from the call has `"source": "api"` and `"user": "alice"`. A missing or wrong token gets a 401 and the agent never runs. The service will not start if `API_TOKENS` is missing or malformed. Add `DB_BACKEND=postgres` (and the Postgres settings) to run it against Postgres.
+
+Stage 1 deliberately stops here. The service uses one database login for everyone, so the database does not yet know which user is asking; the user is recorded by the application. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. The next stages add approval endpoints, per-user workspaces and per-person reviewers.
+
 ### Run in Docker
 
 A `Dockerfile` builds a small image (`python:3.13-slim`, running as a non-root user) with the dependencies from `requirements.txt`. `.dockerignore` keeps `.env`, the databases, and the audit log out of the image, so no secret is ever baked in.
@@ -496,6 +522,7 @@ The audit lines contain the statement text, including any literal values the sta
 ```bash
 python -m unittest test_guardrails -v      # 47 tests on SQLite, about two seconds
 python -m unittest test_guardrails_pg -v   # 56 tests on Postgres (run separately; needs the database up)
+python -m unittest test_service -v         # API login, /chat and user attribution (needs fastapi and httpx)
 python phase12_check.py                    # 11 end-to-end checks, traced in Langfuse under one "phase12-check" trace
 ```
 
@@ -517,7 +544,7 @@ Both suites cover:
 
 Everything runs automatically in GitHub Actions on every push and pull request (`.github/workflows/tests.yml`), on a fresh machine with no secrets, so a change that weakens a guardrail turns the run red.
 
-The workflow has two jobs. The first runs the SQLite guardrail tests. The second starts a throwaway Postgres container, loads the seed data, generates the roles from `policy.py`, and runs the pass/fail checks (`sql/postgres_check.sql`, `sql/postgres_roles_verify.sql`, `pg_check.py`, `pg_approvals_check.py`) and the Postgres hostile-SQL suite against it, so the claim that Postgres itself enforces the rules is re-proven on every push. Its passwords are throwaway values for a container that is destroyed when the job ends.
+The workflow has three jobs. The first runs the SQLite guardrail tests, and the second runs the API service tests (failing if any are skipped). The third starts a throwaway Postgres container, loads the seed data, generates the roles from `policy.py`, and runs the pass/fail checks (`sql/postgres_check.sql`, `sql/postgres_roles_verify.sql`, `pg_check.py`, `pg_approvals_check.py`) and the Postgres hostile-SQL suite against it, so the claim that Postgres itself enforces the rules is re-proven on every push. Its passwords are throwaway values for a container that is destroyed when the job ends.
 
 ### What attacking my own design found
 
@@ -546,6 +573,8 @@ mcp_server.py          # MCP server exposing the same tools to Cursor
 test_guardrails.py     # tests for restricted columns, writes, and hostile SQL (SQLite)
 test_guardrails_pg.py  # the same hostile SQL against Postgres, plus statements sent straight to the database
 phase12_check.py       # end-to-end checks run directly against the tools
+service/               # the API: app.py (endpoints), auth.py (tokens), results.py (approval ids)
+test_service.py        # tests for the API service
 langfuse_check.py      # smoke test for Langfuse credentials and tracing
 docker-compose.yml     # Postgres 17 service (and the app) for local development
 Dockerfile.postgres    # Postgres 17 plus the pgaudit extension, used by docker-compose.yml
@@ -601,7 +630,7 @@ Two groups. The first are limits of the SQLite backend that the Postgres backend
 - **Workspace tables cannot be updated or dropped.** That follows from blocking destructive SQL, so saved tables accumulate and mistakes are fixed by building a new table. Temp tables are the default for scratch work.
 - **Third-party MCP servers run outside these controls.** Only tools wrapped with `@requires_permission` get risk tiers, approval gating, audit logging, and tracing.
 - **Cursor's model runs inside Cursor**, so calls made through the MCP server have tool-level traces but no model or token details. Cursor's own approval prompts are a separate layer from this project's.
-- **One shared session.** The autonomy policy is a single global setting, and there is no per-user isolation: temp tables are shared inside one running server, the Postgres workspace schema (`analyst_ws`) is shared by every user, and the `source` tag is self-declared by each client. A real system would scope permissions per user, per agent, and per environment.
+- **One shared session.** The API service attributes each request to a named user, but the database still sees one login. The autonomy policy is a single global setting, and there is no per-user isolation: temp tables are shared inside one running server, the Postgres workspace schema (`analyst_ws`) is shared by every user, and the `source` tag is self-declared by each client. A real system would scope permissions per user, per agent, and per environment.
 
 ## Roadmap
 
@@ -611,7 +640,7 @@ The system works end to end on SQLite and on Postgres, including reading, writin
 |---|---|---|---|
 | 1 | **Containers** (done) | A Dockerfile and `.dockerignore` (so `.env` and the databases never enter an image), and a `docker-compose.yml` running the app next to Postgres | Setup problems that only appear on one machine |
 | 2 | **Postgres** (done except per-user workspaces, which need real user identity from stage 3) | Built: the schema and seed data, an analyst role with column-level `SELECT` and rights only in its own schema, a separate approver role that can delete, the approval queue as a table the agent can only insert into, `pgaudit`, and the hostile-SQL tests and checks in CI. Still to build: per-user workspace schemas | Terminal bypass; no integrity protection on `approvals.db`; shared approver identity; shared session |
-| 3 | **Service** | A FastAPI service with `/chat` and approval endpoints, authentication, per-user identity and workspaces, per-person reviewers, request expiry, and a reorganisation of the flat folder into a package | Shared session and self-declared `source`; minimal approval |
+| 3 | **Service** (stage 1 done: login, `/chat`, user in the audit log) | A FastAPI service with `/chat` and approval endpoints, authentication, per-user identity and workspaces, per-person reviewers, request expiry, and a reorganisation of the flat folder into a package | Shared session and self-declared `source`; minimal approval |
 | 4 | **Data protection** | Mask personal data in the audit log and Langfuse, and suppress or flag results built from very small groups | Raw queries in logs; small-group re-identification |
 | 5 | **Deployment** (optional) | A managed host with Postgres, secrets management, TLS, and a deploy step in CI. Never public without authentication | |
 
