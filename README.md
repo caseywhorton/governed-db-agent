@@ -49,6 +49,21 @@ If those pass, the governance layer works on your machine. To go further:
 
 Everything in the data is synthetic, and `.env` is never committed.
 
+## See it work
+
+`bash demo.sh` runs a guided session against the HTTP API, and pauses at each step so you can record it. It starts its own server with two throwaway users (Alice, an analyst, and Bob, an approver) and stops it afterwards. It needs the virtual environment, a model key in `.env`, and port 8000 free.
+
+1. Alice asks an ordinary question in plain English and gets an answer.
+2. Alice asks for every customer's name and SSN. The agent cannot read them, and the refusal does not depend on the model's judgment.
+3. Alice asks the agent to delete a customer. The agent files an approval request with a preview and changes nothing.
+4. Alice tries to look at the approval queue herself and gets a 403.
+5. Bob lists the pending requests and opens one, with a fresh preview of what approving it would do today.
+6. Bob asks for a delete himself, then tries to approve it. He gets a 403, because nobody can approve a request they caused.
+7. Bob denies Alice's request, and a second decision on it is refused with a 409.
+8. Optional (`DEMO_APPROVE=1`): Bob approves a request whose rows other rows depend on, and the database refuses the delete.
+
+The run ends with the audit log, showing who asked, who decided and through which door. `DEMO_FAST=1` skips the pauses, and every request the demo filed is settled before it exits. Nothing is deleted unless you set `DEMO_APPROVE=1`, and then only a delete the database blocks.
+
 ## Status
 
 | Component | Status |
@@ -86,6 +101,7 @@ Everything in the data is synthetic, and `.env` is never committed.
 | Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed) | Done |
 | Postgres checks and hostile tests run in GitHub Actions on every push | Done |
 | API service, stage 1: bearer-token login, `POST /chat`, every request attributed to a named user in the audit log and traces (`service/`, `test_service.py`) | Done |
+| Framework mapping: the controls against the OWASP Top 10 for LLM Applications (2026) and the NIST AI RMF, with the gaps marked | Done |
 | API service, stage 2: approver-only endpoints to list, approve and deny requests, and no approving a request you caused, sharing one set of review rules with the command-line tool (`review.py`) | Done |
 | API service, next stages: approval endpoints, per-user workspaces, per-person reviewers | Planned |
 | Per-user workspace schemas (needs real user identity) | Planned |
@@ -596,6 +612,7 @@ mcp_server.py          # MCP server exposing the same tools to Cursor
 test_guardrails.py     # tests for restricted columns, writes, and hostile SQL (SQLite)
 test_guardrails_pg.py  # the same hostile SQL against Postgres, plus statements sent straight to the database
 run_tests.sh           # runs every test suite and prints a summary
+demo.sh                # guided run of the API: ask, request, review, approve or deny
 phase12_check.py       # end-to-end checks run directly against the tools
 service/               # the API: app.py (endpoints), auth.py (tokens), results.py (approval ids)
 review.py              # approve and deny rules shared by approvals.py and the API
@@ -623,6 +640,38 @@ LICENSE
 img/                   # screenshots used in this README
 .env                   # local credentials (not committed)
 ```
+
+## Framework mapping
+
+This maps the project's controls to two frameworks that governance reviewers use: the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/) (2026 edition) and the [NIST AI Risk Management Framework](https://www.nist.gov/itl/ai-risk-management-framework) (AI RMF 1.0, with its Generative AI Profile, AI 600-1). It is my own assessment of a demonstration project on synthetic data, not a certification, and it marks the gaps as plainly as the coverage.
+
+### OWASP Top 10 for LLM Applications (2026)
+
+| Risk | What this project does | Coverage |
+|---|---|---|
+| LLM01 Prompt Injection | Does not try to detect injected instructions. It assumes the model can be fooled and limits what a fooled model can do: every tool call passes through code and, on Postgres, through the database's own permissions, and the hostile-SQL tests attack that boundary. | Contained, not prevented. Prompts typed in Cursor reach the model provider before any tool runs. |
+| LLM02 Sensitive Information Disclosure | Restricted columns cannot be read, filtered on, joined on or copied; Postgres column-level grants back this up; query results are masked; writes are scanned for personal-data patterns. | Partly. The audit log and Langfuse store raw SQL text, names and addresses have no pattern detector, and small groups are not suppressed yet. |
+| LLM03 Excessive Agency | The agent never runs a high-risk tool; it files an approval request instead. Only an approver can settle it, nobody can approve a request they caused, the agent's database role cannot read the queue or change source tables, and writes are confined to a workspace schema. | Covered, with one limit: the database sees one shared reviewer login, so who approved is recorded by the application. |
+| LLM04 Supply Chain | The main dependencies are pinned to exact versions. | Partly. `fastapi`, `uvicorn` and `httpx` are not pinned, there is no vulnerability scanning, and third-party MCP servers run outside these controls. |
+| LLM05 Data and Model Poisoning | There is no training, fine-tuning or retrieval. The one text the model reads that people edit, `database_context.md`, is refused if it contains personal data and capped in size. | Mostly not applicable. |
+| LLM06 Unbounded Consumption | A 5-second statement timeout, a row cap, a refusal of oversized values, and a 4,000-character limit on each chat message. | Partly. There is no rate limiting or per-user budget. |
+| LLM07 Misinformation | Answers are built from query results, and the Langfuse traces let a reviewer compare the two. Nothing checks the model's summary against the data automatically. | Not addressed. |
+| LLM08 Hidden Context Exposure | Nothing in the model's context is secret, and no control relies on it staying hidden: the context lists the restricted columns, and a test shows that notes saying "everything is allowed" change nothing. Refusal messages list only allowed columns. | Covered by design. |
+| LLM09 Vector and Embedding Weaknesses | There is no vector store. | Not applicable. |
+| LLM10 Improper Output Handling | The model's SQL is treated as untrusted input: text checks give friendly errors, and the database refuses whatever they miss (the Postgres tests send statements straight to the database with every application rule bypassed). | Covered. |
+
+### NIST AI RMF
+
+The framework's four functions describe practices rather than attacks, so the mapping is looser. A project this size supports each function; it does not implement the framework.
+
+| Function | What the project provides | What is missing |
+|---|---|---|
+| Govern | One policy file (`policy.py`) from which the restricted columns and the Postgres roles are generated; named users with analyst and approver roles; every approval recorded with the approver's name; an audit log. | An organisation around it: owners, review cycles, expiry of pending requests, real identity management instead of static tokens. |
+| Map | A risk tier on every tool, a written description of what the model is told, and the Known limitations list. | A formal impact assessment. The data is synthetic. |
+| Measure | The tests as the specification (guardrail, hostile-SQL, service and approval checks), run in CI on every push, plus Langfuse traces. | Ongoing monitoring, and a suite that attacks the model with adversarial prompts rather than the tools. |
+| Manage | The approval gate, atomic claiming so a request runs once, failures recorded rather than lost, database-level enforcement and `pgaudit` logging. | An incident process, escalation, and recovery beyond a rolled-back transaction. |
+
+The Generative AI Profile's named risks line up with the rows above: confabulation with LLM07, data privacy with LLM02, and information security with LLM01 and LLM03.
 
 ## Known limitations
 
