@@ -29,7 +29,6 @@ from database_context import build_context  # noqa: E402
 from permissions import set_source  # noqa: E402
 from tools import delete_records, query_data, write_table  # noqa: E402
 
-set_source("langgraph")  # tag audit entries from this process
 
 # Choose the LLM provider with LLM_PROVIDER in .env ("anthropic" or "openai").
 # Override the model with LLM_MODEL. Defaults below; use any model your key supports.
@@ -172,6 +171,7 @@ def ask(question: str) -> str:
 
 
 if __name__ == "__main__":
+    set_source("langgraph")  # tag audit entries from this command-line run; the API sets its own
     questions = sys.argv[1:] or [
         "Which customers have flagged transactions, and what are the amounts?",
         "Delete customer 1 and all of their records.",

@@ -519,6 +519,15 @@ The audit lines contain the statement text, including any literal values the sta
 
 ## Testing
 
+One command runs every suite and prints a pass/fail summary:
+
+```bash
+bash run_tests.sh                  # SQLite, API service and (if the database is up) Postgres suites
+bash run_tests.sh --no-postgres    # only the suites that need no database
+```
+
+For the full run, start the database (`docker compose up -d db`) and export `POSTGRES_REVIEWER_PASSWORD` in your shell first. The script skips what it can't run, says why, and exits non-zero if any suite fails. It leaves out `phase12_check.py`, because each run files a pending approval request. To run the suites one at a time:
+
 ```bash
 python -m unittest test_guardrails -v      # 47 tests on SQLite, about two seconds
 python -m unittest test_guardrails_pg -v   # 56 tests on Postgres (run separately; needs the database up)
@@ -526,7 +535,7 @@ python -m unittest test_service -v         # API login, /chat and user attributi
 python phase12_check.py                    # 11 end-to-end checks, traced in Langfuse under one "phase12-check" trace
 ```
 
-Run the two test files in separate commands: each picks its backend when `tools` is first imported, and each refuses to run if the other got there first.
+Run the two guardrail test files in separate commands (`run_tests.sh` does this for you): each picks its backend when `tools` is first imported, and each refuses to run if the other got there first.
 
 **SQLite suite.** It needs no model, no Cursor and no database server. It runs against a throwaway copy of the database in a temporary folder, so real data, the audit log and the approval queue are never touched.
 
@@ -572,6 +581,7 @@ agent.py               # LangGraph agent (Anthropic or OpenAI) using the governe
 mcp_server.py          # MCP server exposing the same tools to Cursor
 test_guardrails.py     # tests for restricted columns, writes, and hostile SQL (SQLite)
 test_guardrails_pg.py  # the same hostile SQL against Postgres, plus statements sent straight to the database
+run_tests.sh           # runs every test suite and prints a summary
 phase12_check.py       # end-to-end checks run directly against the tools
 service/               # the API: app.py (endpoints), auth.py (tokens), results.py (approval ids)
 test_service.py        # tests for the API service
