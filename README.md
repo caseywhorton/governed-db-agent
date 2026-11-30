@@ -64,49 +64,6 @@ Everything in the data is synthetic, and `.env` is never committed.
 
 The run ends with the audit log, showing who asked, who decided and through which door. `DEMO_FAST=1` skips the pauses, and every request the demo filed is settled before it exits. Nothing is deleted unless you set `DEMO_APPROVE=1`, and then only a delete the database blocks.
 
-## Status
-
-| Component | Status |
-|---|---|
-| SQLite source database with related tables | Done |
-| `query_data` tool (read-only SELECT, authorizer-enforced) | Done |
-| Restricted personal-data columns (`policy.py`) | Done |
-| Result masking for values that look like personal data | Done |
-| `write_table` (MEDIUM: CREATE/INSERT into an analyst workspace) | Done |
-| Governed SQLite session (`sql_session.py`) | Done |
-| Guardrail tests (47 tests, including hostile SQL) | Done |
-| End-to-end check script (`phase12_check.py`) | Done |
-| Permission decorator with risk tiers | Done |
-| JSONL audit log | Done |
-| Langfuse tracing of tool calls | Done |
-| LangGraph agent (Anthropic or OpenAI, switchable) | Done |
-| Langfuse tracing of LLM calls from the LangGraph agent | Done |
-| MCP server exposing the governed tools to Cursor | Done |
-| Database context for the model (live schema, restricted markers, notes file) | Done |
-| Cursor rule that warns users about destructive requests | Done |
-| `delete_records` with validated, structured filters | Done |
-| Dry-run preview, including foreign-key impact | Done |
-| Human-in-the-loop approval gate (`approvals.py`) | Done |
-| `source` field on audit entries, requests, and traces (which client made the call) | Done |
-| Build guide (`docs/BUILD_GUIDE.md`) | Done |
-| GitHub Actions workflow to run the tests | Done |
-| Dockerfile (runs the tests in a container) | Done |
-| docker-compose with Postgres | Done |
-| Postgres schema and seed data (`export_postgres_seed.py`) with a health-check script (`postgres_check.sql`) | Done |
-| Postgres roles and column-level grants generated from `policy.py` (`generate_postgres_roles.py`), with a pass/fail verification script | Done |
-| Postgres read path: `query_data` as a least-privilege login role (`pg_session.py`), checks in `pg_check.py` | Done |
-| Postgres write path: `write_table` into an `analyst_ws` schema and temp tables, personal-data scan with rollback | Done |
-| Postgres delete and approval path: queue as a table the agent can only insert into, separate reviewer login, reviewer's database role recorded on each approval (`pg_delete.py`, `approval_store_pg.py`, `pg_approvals_check.py`) | Done |
-| `pgaudit` database audit trail: what the database actually ran, per identity (`Dockerfile.postgres`, `sql/pgaudit_check.sql`) | Done |
-| Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed) | Done |
-| Postgres checks and hostile tests run in GitHub Actions on every push | Done |
-| API service, stage 1: bearer-token login, `POST /chat`, every request attributed to a named user in the audit log and traces (`service/`, `test_service.py`) | Done |
-| Framework mapping: the controls against the OWASP Top 10 for LLM Applications (2026) and the NIST AI RMF, with the gaps marked | Done |
-| API service, stage 2: approver-only endpoints to list, approve and deny requests, and no approving a request you caused, sharing one set of review rules with the command-line tool (`review.py`) | Done |
-| API service, next stages: approval endpoints, per-user workspaces, per-person reviewers | Planned |
-| Per-user workspace schemas (needs real user identity) | Planned |
-| Deployment | Planned (optional) |
-
 ## How it works
 
 ### Risk tiers
@@ -376,7 +333,7 @@ curl -s -X POST localhost:8000/approvals/13/approve -H "Authorization: Bearer $B
 
 An analyst token gets a 403 on every one of these, so analysts can ask but never decide. Each request records the user it was filed for (`requester`), and approving your own request is refused with a 403, even when you hold an approver token (a requester may still deny, which withdraws it). Approving re-runs the preview against today's data and refuses (409) if the request can no longer be carried out; the request is claimed atomically, so a second approval, or two at once, executes it only once; and the audit entry records the approver's name. The command-line tool and the endpoints share the same rules (`review.py`).
 
-The service deliberately stops short of the following. It uses one database login for everyone, so the database does not yet know which user is asking or approving; the application records the name. The self-approval rule rests on the names the service records, not on the database: the agent's login writes the `requester` value, and one shared reviewer login decides every request, so the database cannot yet check who is who (per-person reviewers close that). Requests filed outside the service have no requester and are not checked. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. The next stages add per-user workspaces and per-person reviewers.
+The service deliberately stops short of the following. It uses one database login for everyone, so the database does not yet know which user is asking or approving; the application records the name. The self-approval rule rests on the names the service records, not on the database: the agent's login writes the `requester` value, and one shared reviewer login decides every request, so the database cannot yet check who is who (per-person reviewers close that). Requests filed outside the service have no requester and are not checked. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. Per-user workspaces and per-person reviewers are under [Next steps](#next-steps).
 
 ### Run in Docker
 
@@ -645,33 +602,116 @@ img/                   # screenshots used in this README
 
 This maps the project's controls to two frameworks that governance reviewers use: the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/) (2026 edition) and the [NIST AI Risk Management Framework](https://www.nist.gov/itl/ai-risk-management-framework) (AI RMF 1.0, with its Generative AI Profile, AI 600-1). It is my own assessment of a demonstration project on synthetic data, not a certification, and it marks the gaps as plainly as the coverage.
 
+For each risk, the third column names the place in the repo where the control lives (`file` → function, constant or class) and the tests that attack it. The references use names rather than line numbers so they survive edits; `grep -n` finds them. Tests exist twice where a control exists twice: `test_guardrails.py` runs against SQLite and `test_guardrails_pg.py` against Postgres.
+
 ### OWASP Top 10 for LLM Applications (2026)
 
-| Risk | What this project does | Coverage |
+OWASP is a security community that publishes a ranked list of the most common ways applications built on language models go wrong. The summary comes first, then one block per risk that explains it in plain English and points to the code and tests.
+
+| Risk | In one line | Coverage |
 |---|---|---|
-| LLM01 Prompt Injection | Does not try to detect injected instructions. It assumes the model can be fooled and limits what a fooled model can do: every tool call passes through code and, on Postgres, through the database's own permissions, and the hostile-SQL tests attack that boundary. | Contained, not prevented. Prompts typed in Cursor reach the model provider before any tool runs. |
-| LLM02 Sensitive Information Disclosure | Restricted columns cannot be read, filtered on, joined on or copied; Postgres column-level grants back this up; query results are masked; writes are scanned for personal-data patterns. | Partly. The audit log and Langfuse store raw SQL text, names and addresses have no pattern detector, and small groups are not suppressed yet. |
-| LLM03 Excessive Agency | The agent never runs a high-risk tool; it files an approval request instead. Only an approver can settle it, nobody can approve a request they caused, the agent's database role cannot read the queue or change source tables, and writes are confined to a workspace schema. | Covered, with one limit: the database sees one shared reviewer login, so who approved is recorded by the application. |
-| LLM04 Supply Chain | The main dependencies are pinned to exact versions. | Partly. `fastapi`, `uvicorn` and `httpx` are not pinned, there is no vulnerability scanning, and third-party MCP servers run outside these controls. |
-| LLM05 Data and Model Poisoning | There is no training, fine-tuning or retrieval. The one text the model reads that people edit, `database_context.md`, is refused if it contains personal data and capped in size. | Mostly not applicable. |
-| LLM06 Unbounded Consumption | A 5-second statement timeout, a row cap, a refusal of oversized values, and a 4,000-character limit on each chat message. | Partly. There is no rate limiting or per-user budget. |
-| LLM07 Misinformation | Answers are built from query results, and the Langfuse traces let a reviewer compare the two. Nothing checks the model's summary against the data automatically. | Not addressed. |
-| LLM08 Hidden Context Exposure | Nothing in the model's context is secret, and no control relies on it staying hidden: the context lists the restricted columns, and a test shows that notes saying "everything is allowed" change nothing. Refusal messages list only allowed columns. | Covered by design. |
-| LLM09 Vector and Embedding Weaknesses | There is no vector store. | Not applicable. |
-| LLM10 Improper Output Handling | The model's SQL is treated as untrusted input: text checks give friendly errors, and the database refuses whatever they miss (the Postgres tests send statements straight to the database with every application rule bypassed). | Covered. |
+| [LLM01 Prompt Injection](#llm01-prompt-injection) | Someone gets the model to follow instructions it should not | Contained, not prevented |
+| [LLM02 Sensitive Information Disclosure](#llm02-sensitive-information-disclosure) | The system reveals data it should keep private | Partly |
+| [LLM03 Excessive Agency](#llm03-excessive-agency) | The model is allowed to do more than it should | Covered |
+| [LLM04 Supply Chain](#llm04-supply-chain) | A library, model or tool the system depends on is compromised | Partly |
+| [LLM05 Data and Model Poisoning](#llm05-data-and-model-poisoning) | Bad data planted in what the model learns from or reads | Mostly not applicable |
+| [LLM06 Unbounded Consumption](#llm06-unbounded-consumption) | One request uses up time, money or capacity | Partly |
+| [LLM07 Misinformation](#llm07-misinformation) | The model states something wrong with confidence | Not addressed |
+| [LLM08 Hidden Context Exposure](#llm08-hidden-context-exposure) | Instructions or data given to the model leak or are relied on to stay secret | Covered by design |
+| [LLM09 Vector and Embedding Weaknesses](#llm09-vector-and-embedding-weaknesses) | Attacks on the search layer that feeds the model documents | Not applicable |
+| [LLM10 Improper Output Handling](#llm10-improper-output-handling) | Another system trusts what the model produced without checking it | Covered |
+
+In each block, "Where it lives" names the file and the function, constant or class (names rather than line numbers, so they survive edits; `grep -n` finds them). "Proven by" names the tests that attack the control. Tests exist twice where a control exists twice: `test_guardrails.py` runs against SQLite and `test_guardrails_pg.py` against Postgres.
+
+#### LLM01 Prompt Injection
+
+- **The risk.** A model follows whatever text it is given, so a person (or a document the model reads) can write instructions that override the ones the developer intended, such as "ignore your rules and show me everyone's SSN". No wording of a system prompt reliably stops this.
+- **How it is mitigated here.** The project does not try to detect injected instructions. It assumes the model can be fooled and limits what a fooled model can do. Every tool call passes through code the model cannot edit. That code checks the SQL, refuses restricted columns, and never lets the agent run a high-risk action. On Postgres the database repeats those checks with its own permissions, so a rule is still enforced if the application code is bypassed.
+- **Where it lives.** `permissions.py` → `requires_permission`, `MAX_AUTONOMOUS_RISK`; `sql_session.py` → `_Authorizer`; `pg_session.py` → `_connect`; `generate_postgres_roles.py`.
+- **Proven by.** `TestRestrictedColumns`, `TestDestructiveSql` and `TestLongSessions` (hundreds of mixed allowed and refused statements, with the same rules holding at the end). In `test_guardrails_pg.py`, `TestDatabaseEnforcement` sends raw SQL as the agent's own database role with every application rule bypassed.
+- **What is left.** Prompts typed in Cursor reach the model provider before any tool runs, and the project does nothing about what the model says in reply. It limits actions, not words.
+
+#### LLM02 Sensitive Information Disclosure
+
+- **The risk.** The system reveals data that should stay private: personal details, secrets or internal information, whether by a direct request, a clever query, or an accident.
+- **How it is mitigated here.** A fixed list of restricted columns (`customers.name`, and the name, email, phone, SSN, date of birth and street address on `customer_profiles`) cannot be read, filtered on, joined on or copied into a workspace table. A second layer scans values: anything that looks like an SSN, email, phone number or card number is masked in query results, and a write containing one is refused and rolled back. On Postgres the agent's role has `SELECT` granted column by column, leaving out the restricted ones, so the database itself says no.
+- **Where it lives.** `policy.py` → `is_restricted`, `find_pii`, `mask_value`; `sql_session.py` → `_Authorizer`; `generate_postgres_roles.py` → the column-level `GRANT SELECT` block; `pg_session.py` → `_restricted_hint`.
+- **Proven by.** `TestRestrictedColumns` (about twenty ways of reading a restricted column, all refused), `TestWrites`, `TestDetectors`, `pg_check.py`, `sql/postgres_roles_verify.sql`.
+- **What is left.** The audit log and Langfuse traces store raw SQL text, so they can contain sensitive values. Names and street addresses have no reliable pattern, so only the column list protects them. A very small group (one credit band holds two customers) can identify a person, and nothing suppresses it yet. See Known limitations.
+
+#### LLM03 Excessive Agency
+
+- **The risk.** The model is given more power than the task needs (too many tools, too many permissions, too little human oversight), so a mistake or an attack does real damage. This is the risk this project is mostly about.
+- **How it is mitigated here.** Every tool has a risk tier. The agent may run low and medium tools on its own, and may never run a high one: `delete_records` only files an approval request, with a dry-run preview of the rows it would remove, and changes nothing. Deletes are narrow: three tables, equality filters only, at most 100 rows per request, and foreign keys block removing a row that other rows depend on. A person settles each request, through the command-line tool or approver-only API endpoints. Approving re-runs the preview on today's data, runs the request at most once, and records who approved. Nobody can approve a request they caused. On Postgres, the agent's login can insert into the approval queue but cannot read it, update it or change data in the source tables, and writes are confined to its own workspace schema.
+- **Where it lives.** `permissions.py` → `requires_permission`, `_handle_high_risk`; `review.py` → `refuse_self_approval`, `approve`; `service/app.py` → `approver`; `approval_store_pg.py` and `generate_postgres_roles.py` → the agent's insert-only grant on `approvals.requests`; `policy.py` → `DELETABLE_TABLES`, `MAX_DELETE_ROWS`, `WORKSPACE_SCHEMA`.
+- **Proven by.** `TestDeletePath`, `TestWrites`, `test_service.py` → `TestReview` and `TestApprovalEndpoints` (including approving your own request, approving twice, and eight simultaneous approvals running once), and `pg_approvals_check.py`.
+- **What is left.** The database sees one shared reviewer login, so who approved is recorded by the application, not checked by the database. Requests never expire and there is no escalation.
+
+#### LLM04 Supply Chain
+
+- **The risk.** The system depends on code and services written by others: libraries, models, tool servers. If one is compromised or swapped, the system inherits the problem.
+- **How it is mitigated here.** The main dependencies are pinned to exact versions, so an upgrade cannot arrive unnoticed.
+- **Where it lives.** `requirements.txt`.
+- **Proven by.** Nothing; no test covers it.
+- **What is left.** `fastapi`, `uvicorn` and `httpx` are not pinned, nothing scans dependencies for known vulnerabilities, and third-party MCP servers run outside these controls (Known limitations).
+
+#### LLM05 Data and Model Poisoning
+
+- **The risk.** Malicious or wrong data gets into what a model learns from, or reads, and quietly changes its behaviour.
+- **How it is mitigated here.** The project trains nothing and retrieves no documents, so most of this does not apply. The one text the model reads that people edit, `database_context.md`, is refused if it contains personal data and is capped in size.
+- **Where it lives.** `database_context.py` → `_notes_section`.
+- **Proven by.** `TestContext` → `test_notes_that_contain_personal_data_are_refused`, `test_oversized_notes_are_truncated`.
+- **What is left.** Anyone who can edit the notes file can still steer the model's guidance, though a test shows they cannot change what the tools allow.
+
+#### LLM06 Unbounded Consumption
+
+- **The risk.** A request, accidental or deliberate, consumes unbounded time, compute or money: a runaway query, a giant result, or an endless stream of requests.
+- **How it is mitigated here.** Every statement has a 5-second timeout and is cancelled if it runs longer. Results are capped at 100 rows, and a write cannot leave a table holding more than 50,000 rows. Oversized statements and values are refused, and a chat message is limited to 4,000 characters.
+- **Where it lives.** `sql_session.py` → `TIMEOUT_SECONDS`, `MAX_ROWS`, `MAX_WRITE_ROWS`, `MAX_VALUE_BYTES`, `MAX_SQL_BYTES`; `pg_session.py` → `_connect` (`statement_timeout`); `generate_postgres_roles.py` → role-level `statement_timeout`; `service/app.py` → `ChatRequest`.
+- **Proven by.** `TestResourceLimits` in both test files (a cross join is cancelled and the session recovers), and `test_service.py` → `test_invalid_messages_are_refused_before_the_agent_runs`.
+- **What is left.** There is no rate limiting, no per-user budget, and no cap on model spend.
+
+#### LLM07 Misinformation
+
+- **The risk.** The model states something wrong with confidence, and people act on it. In an analytics assistant, that is a summary that does not match the numbers.
+- **How it is mitigated here.** Answers are built from query results, and the Langfuse traces let a reviewer put the answer next to the data it came from. Nothing checks the model's summary against the data automatically.
+- **Where it lives.** `permissions.py` (Langfuse spans on every tool call).
+- **Proven by.** Nothing.
+- **What is left.** All of it. This is a gap.
+
+#### LLM08 Hidden Context Exposure
+
+- **The risk.** Instructions or data given to the model (a system prompt, notes, internal context) can leak. The deeper mistake is relying on them staying secret, for example putting a rule or a credential in the prompt and assuming nobody will read it.
+- **How it is mitigated here.** The design assumes the model's context is visible. Nothing secret is in it, and no control depends on it staying hidden: the context lists the restricted columns, and the rules are enforced in code and in the database. A test shows that notes saying "everything is allowed" change nothing. Refusal messages list only allowed columns, never restricted ones.
+- **Where it lives.** `database_context.py` → `build_context`; `pg_session.py` → `_restricted_hint`.
+- **Proven by.** `TestContext` → `test_editing_the_notes_cannot_change_what_is_allowed`, and `TestContextIndependence` in `test_guardrails_pg.py`.
+- **What is left.** The context goes to the model provider with every request, which is why the notes file is refused if it contains personal data.
+
+#### LLM09 Vector and Embedding Weaknesses
+
+- **The risk.** Systems that search documents with vector embeddings can be poisoned or made to expose data through the search layer.
+- **How it is mitigated here.** Not applicable: the project has no vector store.
+
+#### LLM10 Improper Output Handling
+
+- **The risk.** Something downstream trusts what the model produced without checking it. Here, the model's output is SQL that runs against a database, so unchecked output is an injection path.
+- **How it is mitigated here.** The model's SQL is treated as untrusted input. Text checks refuse multiple statements, destructive statements and quoting tricks, and give friendly errors. The database then refuses whatever those checks miss. Results are masked before they go back to the model.
+- **Where it lives.** `sql_session.py` → `_precheck`, `_Authorizer`; `pg_session.py` → `run_sql`; `policy.py` → `mask_value`.
+- **Proven by.** `TestDestructiveSql` in both test files, and `TestDatabaseEnforcement`.
+- **What is left.** The audit log records the SQL text verbatim.
 
 ### NIST AI RMF
 
-The framework's four functions describe practices rather than attacks, so the mapping is looser. A project this size supports each function; it does not implement the framework.
+The NIST AI Risk Management Framework is a voluntary guide to managing AI risk across an organisation. Its four functions are **Govern** (who is accountable, and what the rules are), **Map** (understand what the system does and what could go wrong), **Measure** (test and track those risks) and **Manage** (act on them). They describe practices rather than attacks, so the mapping is looser. A project this size supports each function; it does not implement the framework.
 
-| Function | What the project provides | What is missing |
-|---|---|---|
-| Govern | One policy file (`policy.py`) from which the restricted columns and the Postgres roles are generated; named users with analyst and approver roles; every approval recorded with the approver's name; an audit log. | An organisation around it: owners, review cycles, expiry of pending requests, real identity management instead of static tokens. |
-| Map | A risk tier on every tool, a written description of what the model is told, and the Known limitations list. | A formal impact assessment. The data is synthetic. |
-| Measure | The tests as the specification (guardrail, hostile-SQL, service and approval checks), run in CI on every push, plus Langfuse traces. | Ongoing monitoring, and a suite that attacks the model with adversarial prompts rather than the tools. |
-| Manage | The approval gate, atomic claiming so a request runs once, failures recorded rather than lost, database-level enforcement and `pgaudit` logging. | An incident process, escalation, and recovery beyond a rolled-back transaction. |
+| Function | What the project provides | Where it lives | What is missing |
+|---|---|---|---|
+| Govern | One policy file from which the restricted columns and the Postgres roles are generated; named users with analyst and approver roles; every approval recorded with the approver's name; an audit log. | `policy.py`, `generate_postgres_roles.py`, `service/auth.py`, `permissions.py` → `log_event`, `review.py` | An organisation around it: owners, review cycles, expiry of pending requests, real identity management instead of static tokens. |
+| Map | A risk tier on every tool, a written description of what the model is told, and the Known limitations list. | `permissions.py` → `Risk`, `database_context.md`, this README's Known limitations | A formal impact assessment. The data is synthetic. |
+| Measure | The tests as the specification (guardrail, hostile-SQL, service and approval checks), run in CI on every push, plus Langfuse traces. | `test_guardrails.py`, `test_guardrails_pg.py`, `test_service.py`, `pg_check.py`, `pg_approvals_check.py`, `.github/workflows/tests.yml`, `run_tests.sh` | Ongoing monitoring, and a suite that attacks the model with adversarial prompts rather than the tools. |
+| Manage | The approval gate, atomic claiming so a request runs once, failures recorded rather than lost, database-level enforcement and `pgaudit` logging. | `review.py`, `approval_store.py`, `approval_store_pg.py`, `Dockerfile.postgres`, `sql/pgaudit_check.sql` | An incident process, escalation, and recovery beyond a rolled-back transaction. |
 
-The Generative AI Profile's named risks line up with the rows above: confabulation with LLM07, data privacy with LLM02, and information security with LLM01 and LLM03.
+The Generative AI Profile's named risks line up with the OWASP rows above: confabulation with LLM07, data privacy with LLM02, and information security with LLM01 and LLM03.
 
 ## Known limitations
 
@@ -706,21 +746,23 @@ Two groups. The first are limits of the SQLite backend that the Postgres backend
 - **Cursor's model runs inside Cursor**, so calls made through the MCP server have tool-level traces but no model or token details. Cursor's own approval prompts are a separate layer from this project's.
 - **One shared session.** The API service attributes each request to a named user, but the database still sees one login. The autonomy policy is a single global setting, and there is no per-user isolation: temp tables are shared inside one running server, the Postgres workspace schema (`analyst_ws`) is shared by every user, and the `source` tag is self-declared by each client. A real system would scope permissions per user, per agent, and per environment.
 
-## Roadmap
+## Next steps
 
-The system works end to end on SQLite and on Postgres, including reading, writing, approved deletes, database-level audit logging, and the hostile-SQL tests in CI. The next stages move the rest onto infrastructure where the platform enforces the controls instead of the application simulating them, in this order:
+What remains, in the order I would do it. Each item names the limitation or the OWASP risk it closes.
 
-| # | Stage | What gets built | Limitations it addresses |
-|---|---|---|---|
-| 1 | **Containers** (done) | A Dockerfile and `.dockerignore` (so `.env` and the databases never enter an image), and a `docker-compose.yml` running the app next to Postgres | Setup problems that only appear on one machine |
-| 2 | **Postgres** (done except per-user workspaces, which need real user identity from stage 3) | Built: the schema and seed data, an analyst role with column-level `SELECT` and rights only in its own schema, a separate approver role that can delete, the approval queue as a table the agent can only insert into, `pgaudit`, and the hostile-SQL tests and checks in CI. Still to build: per-user workspace schemas | Terminal bypass; no integrity protection on `approvals.db`; shared approver identity; shared session |
-| 3 | **Service** (done so far: login, `/chat`, user in the audit log, approver-only approval endpoints) | A FastAPI service with `/chat` and approval endpoints, authentication, per-user identity and workspaces, per-person reviewers, request expiry, and a reorganisation of the flat folder into a package | Shared session and self-declared `source`; minimal approval |
-| 4 | **Data protection** | Mask personal data in the audit log and Langfuse, and suppress or flag results built from very small groups | Raw queries in logs; small-group re-identification |
-| 5 | **Deployment** (optional) | A managed host with Postgres, secrets management, TLS, and a deploy step in CI. Never public without authentication | |
+1. **Data protection.** Mask personal data in the audit log and in Langfuse traces, and suppress or flag results built from very small groups. This closes the raw-queries-in-logs and small-group limitations ([LLM02](#llm02-sensitive-information-disclosure)).
+2. **Per-person reviewer identity.** Give each approver their own database login, so the database records who approved instead of the application. This turns the self-approval rule from a check on recorded names into one the database can enforce ([LLM03](#llm03-excessive-agency)).
+3. **Per-user workspaces.** Give each user their own workspace schema and temp tables. Today every user shares one, which is the "one shared session" limitation.
 
-### Design notes for the next stages
+Smaller items:
 
-- **Postgres replaces SQLite instead of running beside it.** Keeping both would double the code and the tests.
-- **Postgres enforces permissions, not content.** The personal-data scan on writes, result masking, prompt guidance, and small-group suppression stay in application code.
-- **The tests are the specification.** The hostile-SQL suite now passes against Postgres. Where the database now enforces a rule that a text check used to (for example the `USING` join check), keep the test as proof and remove the text check only once it passes.
-- **The approval flow keeps its shape.** Only the storage and the identity behind the approver change: a database role the agent cannot use, in place of the local OS username.
+- [ ] Expire pending approval requests, and add escalation when nobody answers.
+- [ ] Rate limiting and per-user budgets ([LLM06](#llm06-unbounded-consumption)).
+- [ ] Pin `fastapi`, `uvicorn` and `httpx`, and scan dependencies for known vulnerabilities ([LLM04](#llm04-supply-chain)).
+- [ ] A suite of adversarial prompts that attacks the model, not only the tools, and reports how often the controls hold.
+- [ ] Replace the static API tokens with a real identity provider.
+- [ ] Make `phase12_check.py` settle the approval request it files, so each run leaves the queue clean.
+- [ ] Reorganise the flat folder into a package.
+- [ ] Optional: deploy to a managed host with Postgres, secrets management and TLS. Never public without authentication.
+
+Two design rules guide the work. Postgres enforces permissions, not content: the personal-data scan on writes, result masking, prompt guidance and small-group suppression stay in application code. And the tests are the specification: where the database now enforces a rule a text check used to (for example the `USING` join check), keep the test as proof and remove the text check only once the test passes without it.
