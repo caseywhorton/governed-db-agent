@@ -17,12 +17,15 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+os.environ["DB_BACKEND"] = "sqlite"  # these tests use a throwaway SQLite approval queue
 os.environ.setdefault("LANGFUSE_TRACING_ENABLED", "false")  # don't send test traces
 os.environ.setdefault("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
 os.environ.setdefault("LANGFUSE_SECRET_KEY", "sk-lf-test")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import approval_store  # noqa: E402
 import permissions  # noqa: E402
+import review  # noqa: E402
 from permissions import Risk, requires_permission  # noqa: E402
 from service.auth import User, authenticate, load_tokens  # noqa: E402
 from service.results import pending_request_ids  # noqa: E402
@@ -42,6 +45,140 @@ SPEC = f"{ALICE}:alice:analyst,{BOB}:bob:approver"
 @requires_permission(Risk.LOW)
 def ping_tool():
     return {"ok": True}
+
+
+# A stand-in for a destructive tool: real permission layer, real approval queue, fake effect.
+EXECUTED = []
+PREVIEW = {"ok": True, "would_delete": 1}
+
+
+def _preview(item):
+    return dict(PREVIEW)
+
+
+@requires_permission(Risk.HIGH, preview=_preview)
+def dummy_delete(item):
+    EXECUTED.append(item)
+    return {"ok": True, "deleted": 1}
+
+
+@requires_permission(Risk.HIGH, preview=_preview)
+def dummy_explode(item):
+    raise RuntimeError("boom")
+
+
+class ApprovalCase(unittest.TestCase):
+    """Throwaway audit log and approval queue, and a clean slate for the stand-in tools."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_log = permissions.AUDIT_LOG
+        self._orig_db = approval_store.DB_PATH
+        permissions.AUDIT_LOG = Path(self._tmp.name) / "audit_log.jsonl"
+        approval_store.DB_PATH = Path(self._tmp.name) / "approvals.db"
+        EXECUTED.clear()
+        PREVIEW.clear()
+        PREVIEW.update({"ok": True, "would_delete": 1})
+
+    def tearDown(self):
+        permissions.AUDIT_LOG = self._orig_log
+        approval_store.DB_PATH = self._orig_db
+        self._tmp.cleanup()
+
+    def file_request(self, tool=dummy_delete, item="row-1"):
+        """The agent asks for a destructive action; returns the pending request id."""
+        out = tool(item)
+        self.assertEqual(out["status"], "pending_approval")
+        return out["request_id"]
+
+    def audit(self):
+        return [json.loads(line) for line in permissions.AUDIT_LOG.read_text().splitlines()]
+
+
+class TestReview(ApprovalCase):
+    def test_filing_a_request_executes_nothing(self):
+        self.file_request()
+        self.assertEqual(EXECUTED, [])
+
+    def test_approve_runs_the_tool_once_and_records_the_reviewer(self):
+        rid = self.file_request()
+        req = review.load(rid)
+        review.check_can_execute(req)
+        status, result = review.approve(req, "bob")
+        self.assertEqual((status, result["deleted"]), ("executed", 1))
+        self.assertEqual(EXECUTED, ["row-1"])
+        saved = review.load(rid)
+        self.assertEqual((saved["status"], saved["reviewer"]), ("executed", "bob"))
+        entry = self.audit()[-1]
+        self.assertEqual((entry["decision"], entry["approver"], entry["request_id"]),
+                         ("approved_by_human", "bob", rid))
+
+    def test_a_second_approval_is_refused_and_nothing_runs_twice(self):
+        rid = self.file_request()
+        review.approve(review.load(rid), "bob")
+        with self.assertRaises(review.ReviewError) as caught:
+            review.check_can_execute(review.load(rid))
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(review.ReviewError):
+            review.approve(review.load(rid), "carol")
+        self.assertEqual(EXECUTED, ["row-1"])
+
+    def test_simultaneous_approvals_execute_exactly_once(self):
+        rid = self.file_request()
+        req = review.load(rid)
+
+        def attempt(name):
+            try:
+                return review.approve(req, name)[0]
+            except review.ReviewError:
+                return "refused"
+
+        with ThreadPoolExecutor(8) as pool:
+            outcomes = list(pool.map(attempt, [f"r{i}" for i in range(8)]))
+        self.assertEqual(outcomes.count("executed"), 1)
+        self.assertEqual(outcomes.count("refused"), 7)
+        self.assertEqual(EXECUTED, ["row-1"])
+
+    def test_a_request_that_no_longer_validates_stays_pending(self):
+        rid = self.file_request()
+        PREVIEW.update({"ok": False, "error": "The rows are gone."})
+        with self.assertRaises(review.ReviewError) as caught:
+            review.check_can_execute(review.load(rid))
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("The rows are gone.", caught.exception.message)
+        self.assertEqual(review.load(rid)["status"], "pending")
+        self.assertEqual(EXECUTED, [])
+
+    def test_deny_records_the_reason_and_blocks_approval(self):
+        rid = self.file_request()
+        review.deny(review.load(rid), "bob", "too broad")
+        saved = review.load(rid)
+        self.assertEqual((saved["status"], saved["reviewer"], saved["result"]),
+                         ("denied", "bob", "too broad"))
+        self.assertEqual(self.audit()[-1]["decision"], "denied_by_human")
+        with self.assertRaises(review.ReviewError):
+            review.deny(review.load(rid), "bob", "again")
+        with self.assertRaises(review.ReviewError):
+            review.check_can_execute(review.load(rid))
+        self.assertEqual(EXECUTED, [])
+
+    def test_a_tool_that_raises_is_recorded_as_failed(self):
+        rid = self.file_request(dummy_explode)
+        status, result = review.approve(review.load(rid), "bob")
+        self.assertEqual(status, "failed")
+        self.assertFalse(result["ok"])
+        self.assertEqual(review.load(rid)["status"], "failed")
+
+    def test_unknown_request_is_a_404(self):
+        with self.assertRaises(review.ReviewError) as caught:
+            review.load(9999)
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_the_client_view_is_parsed_and_has_no_internals(self):
+        view = review.public(review.load(self.file_request(item="row-7")))
+        self.assertEqual((view["args"], view["status"], view["tool"]), (["row-7"], "pending", "dummy_delete"))
+        self.assertEqual(view["preview"]["would_delete"], 1)
+        self.assertEqual(view["requested_via"], "direct")
 
 
 class TestLoadTokens(unittest.TestCase):
@@ -261,6 +398,88 @@ class TestHttp(unittest.TestCase):
     def test_the_user_does_not_stick_to_later_requests(self):
         self.chat("one", ALICE)
         self.assertIsNone(permissions.get_user())
+
+
+@unittest.skipIf(TestClient is None, "fastapi and httpx are not installed")
+class TestApprovalEndpoints(ApprovalCase):
+    def setUp(self):
+        super().setUp()
+        app.dependency_overrides[get_tokens] = lambda: load_tokens(SPEC)
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        app.dependency_overrides.clear()
+        super().tearDown()
+
+    def call(self, method, path, token=BOB, **kwargs):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        return self.client.request(method, path, headers=headers, **kwargs)
+
+    def test_analysts_and_anonymous_callers_cannot_review_anything(self):
+        rid = self.file_request()
+        routes = [("get", "/approvals"), ("get", f"/approvals/{rid}"),
+                  ("post", f"/approvals/{rid}/approve"), ("post", f"/approvals/{rid}/deny")]
+        for method, path in routes:
+            with self.subTest(path, role="analyst"):
+                self.assertEqual(self.call(method, path, ALICE).status_code, 403)
+            with self.subTest(path, role="anonymous"):
+                self.assertEqual(self.call(method, path, None).status_code, 401)
+        self.assertEqual(review.load(rid)["status"], "pending")
+        self.assertEqual(EXECUTED, [])
+
+    def test_the_list_shows_pending_requests_by_default(self):
+        first = self.file_request(item="a")
+        second = self.file_request(item="b")
+        review.deny(review.load(second), "bob", "no")
+        body = self.call("get", "/approvals").json()
+        self.assertEqual([r["id"] for r in body["requests"]], [first])
+        everything = self.call("get", "/approvals?status=all").json()
+        self.assertEqual([r["id"] for r in everything["requests"]], [first, second])
+        self.assertEqual(self.call("get", "/approvals?status=bogus").status_code, 422)
+
+    def test_the_detail_includes_a_fresh_preview(self):
+        rid = self.file_request()
+        PREVIEW["would_delete"] = 5
+        body = self.call("get", f"/approvals/{rid}").json()
+        self.assertEqual(body["current_preview"]["would_delete"], 5)
+        self.assertEqual(self.call("get", "/approvals/9999").status_code, 404)
+
+    def test_an_approver_can_approve_once(self):
+        rid = self.file_request()
+        response = self.call("post", f"/approvals/{rid}/approve")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json()["status"], response.json()["approver"]), ("executed", "bob"))
+        self.assertEqual(EXECUTED, ["row-1"])
+        entry = self.audit()[-1]
+        self.assertEqual((entry["decision"], entry["approver"], entry["source"]),
+                         ("approved_by_human", "bob", "api"))
+        self.assertEqual(self.call("post", f"/approvals/{rid}/approve").status_code, 409)
+        self.assertEqual(EXECUTED, ["row-1"])
+
+    def test_approving_refuses_when_the_preview_no_longer_passes(self):
+        rid = self.file_request()
+        PREVIEW.update({"ok": False, "error": "The rows are gone."})
+        response = self.call("post", f"/approvals/{rid}/approve")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("The rows are gone.", response.json()["detail"])
+        self.assertEqual((review.load(rid)["status"], EXECUTED), ("pending", []))
+
+    def test_an_approver_can_deny_with_or_without_a_reason(self):
+        one, two = self.file_request(item="a"), self.file_request(item="b")
+        r = self.call("post", f"/approvals/{one}/deny", json={"reason": "too broad"})
+        self.assertEqual((r.status_code, r.json()["reason"]), (200, "too broad"))
+        r = self.call("post", f"/approvals/{two}/deny")
+        self.assertEqual((r.status_code, r.json()["reason"]), (200, "denied by reviewer"))
+        self.assertEqual(self.call("post", f"/approvals/{one}/deny").status_code, 409)
+        self.assertEqual(self.call("post", f"/approvals/{one}/approve").status_code, 409)
+        self.assertEqual(self.call("post", "/approvals/9999/deny").status_code, 404)
+        self.assertEqual(EXECUTED, [])
+
+    def test_a_reason_that_is_too_long_is_refused(self):
+        rid = self.file_request()
+        r = self.call("post", f"/approvals/{rid}/deny", json={"reason": "x" * 501})
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(review.load(rid)["status"], "pending")
 
 
 if __name__ == "__main__":

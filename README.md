@@ -86,6 +86,7 @@ Everything in the data is synthetic, and `.env` is never committed.
 | Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed) | Done |
 | Postgres checks and hostile tests run in GitHub Actions on every push | Done |
 | API service, stage 1: bearer-token login, `POST /chat`, every request attributed to a named user in the audit log and traces (`service/`, `test_service.py`) | Done |
+| API service, stage 2: approver-only endpoints to list, approve and deny requests, sharing one set of review rules with the command-line tool (`review.py`) | Done |
 | API service, next stages: approval endpoints, per-user workspaces, per-person reviewers | Planned |
 | Per-user workspace schemas (needs real user identity) | Planned |
 | Deployment | Planned (optional) |
@@ -347,7 +348,19 @@ tail -2 audit_log.jsonl
 
 The reply carries the answer and any `pending_approvals` request ids, and each audit entry from the call has `"source": "api"` and `"user": "alice"`. A missing or wrong token gets a 401 and the agent never runs. The service will not start if `API_TOKENS` is missing or malformed. Add `DB_BACKEND=postgres` (and the Postgres settings) to run it against Postgres.
 
-Stage 1 deliberately stops here. The service uses one database login for everyone, so the database does not yet know which user is asking; the user is recorded by the application. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. The next stages add approval endpoints, per-user workspaces and per-person reviewers.
+**Reviewing requests.** When the agent asks for something destructive, the reply carries the request id in `pending_approvals`, and nothing is changed. An approver token (Bob's, above) settles it:
+
+```bash
+curl -s localhost:8000/approvals -H "Authorization: Bearer $BOB"                  # pending requests
+curl -s localhost:8000/approvals/13 -H "Authorization: Bearer $BOB"               # one request, with a fresh preview
+curl -s -X POST localhost:8000/approvals/13/deny -H "Authorization: Bearer $BOB" \
+  -H "Content-Type: application/json" -d '{"reason": "too broad"}'
+curl -s -X POST localhost:8000/approvals/13/approve -H "Authorization: Bearer $BOB"
+```
+
+An analyst token gets a 403 on every one of these, so the person who asks and the person who approves are different tokens. Approving re-runs the preview against today's data and refuses (409) if the request can no longer be carried out; the request is claimed atomically, so a second approval, or two at once, executes it only once; and the audit entry records the approver's name. The command-line tool and the endpoints share the same rules (`review.py`).
+
+The service deliberately stops short of the following. It uses one database login for everyone, so the database does not yet know which user is asking or approving; the application records the name. An approver can approve a request they caused themselves, because requests do not yet record who asked. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. The next stages add per-user workspaces and per-person reviewers.
 
 ### Run in Docker
 
@@ -531,7 +544,7 @@ For the full run, start the database (`docker compose up -d db`) and export `POS
 ```bash
 python -m unittest test_guardrails -v      # 47 tests on SQLite, about two seconds
 python -m unittest test_guardrails_pg -v   # 56 tests on Postgres (run separately; needs the database up)
-python -m unittest test_service -v         # API login, /chat and user attribution (needs fastapi and httpx)
+python -m unittest test_service -v         # API login, /chat, user attribution and the approval endpoints (needs fastapi and httpx)
 python phase12_check.py                    # 11 end-to-end checks, traced in Langfuse under one "phase12-check" trace
 ```
 
@@ -584,6 +597,7 @@ test_guardrails_pg.py  # the same hostile SQL against Postgres, plus statements 
 run_tests.sh           # runs every test suite and prints a summary
 phase12_check.py       # end-to-end checks run directly against the tools
 service/               # the API: app.py (endpoints), auth.py (tokens), results.py (approval ids)
+review.py              # approve and deny rules shared by approvals.py and the API
 test_service.py        # tests for the API service
 langfuse_check.py      # smoke test for Langfuse credentials and tracing
 docker-compose.yml     # Postgres 17 service (and the app) for local development
@@ -650,7 +664,7 @@ The system works end to end on SQLite and on Postgres, including reading, writin
 |---|---|---|---|
 | 1 | **Containers** (done) | A Dockerfile and `.dockerignore` (so `.env` and the databases never enter an image), and a `docker-compose.yml` running the app next to Postgres | Setup problems that only appear on one machine |
 | 2 | **Postgres** (done except per-user workspaces, which need real user identity from stage 3) | Built: the schema and seed data, an analyst role with column-level `SELECT` and rights only in its own schema, a separate approver role that can delete, the approval queue as a table the agent can only insert into, `pgaudit`, and the hostile-SQL tests and checks in CI. Still to build: per-user workspace schemas | Terminal bypass; no integrity protection on `approvals.db`; shared approver identity; shared session |
-| 3 | **Service** (stage 1 done: login, `/chat`, user in the audit log) | A FastAPI service with `/chat` and approval endpoints, authentication, per-user identity and workspaces, per-person reviewers, request expiry, and a reorganisation of the flat folder into a package | Shared session and self-declared `source`; minimal approval |
+| 3 | **Service** (done so far: login, `/chat`, user in the audit log, approver-only approval endpoints) | A FastAPI service with `/chat` and approval endpoints, authentication, per-user identity and workspaces, per-person reviewers, request expiry, and a reorganisation of the flat folder into a package | Shared session and self-declared `source`; minimal approval |
 | 4 | **Data protection** | Mask personal data in the audit log and Langfuse, and suppress or flag results built from very small groups | Raw queries in logs; small-group re-identification |
 | 5 | **Deployment** (optional) | A managed host with Postgres, secrets management, TLS, and a deploy step in CI. Never public without authentication | |
 

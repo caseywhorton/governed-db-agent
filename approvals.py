@@ -14,6 +14,8 @@ can file a request; only a person running this script can approve it. Approving:
   2. asks for explicit confirmation,
   3. executes the original function and records the outcome,
   4. writes the approver's identity to the audit log.
+
+The steps after the confirmation live in review.py, which the API's approval endpoints share.
 """
 
 import argparse
@@ -23,9 +25,10 @@ import sys
 import textwrap
 
 import permissions
+import review
 import tools  # noqa: F401  (importing registers the governed functions)
 import approval_store as store
-from langfuse import get_client, observe
+from langfuse import get_client
 
 permissions.set_source("approvals-cli")  # tag audit entries from this process
 
@@ -72,20 +75,6 @@ def cmd_show(args) -> None:
     _print_request(_load(args.id))
 
 
-@observe(name="human-approval")
-def _execute(req: dict, reviewer: str) -> dict:
-    get_client().update_current_span(
-        metadata={
-            "request_id": req["id"],
-            "tool": req["tool"],
-            "approver": reviewer,
-            "requested_via": req["source"] or "unknown",
-        }
-    )
-    fn = permissions.REGISTRY[req["tool"]]
-    return fn(*json.loads(req["args"]), **json.loads(req["kwargs"]))
-
-
 def cmd_approve(args) -> None:
     req = _load(args.id)
     if req["status"] != "pending":
@@ -121,49 +110,21 @@ def cmd_approve(args) -> None:
         return
 
     reviewer = getpass.getuser()
-    if not store.claim_request(req["id"], reviewer):
-        print("Someone else handled this request first; nothing was executed.")
+    try:
+        status, result = review.approve(req, reviewer)
+    except review.ReviewError as e:
+        print(e.message)
         return
-
-    result = _execute(req, reviewer)
-    status = "executed" if isinstance(result, dict) and result.get("ok") else "failed"
-    store.finish_request(req["id"], status, result)
-    permissions.log_event(
-        {
-            "timestamp": store._now(),
-            "tool": req["tool"],
-            "risk": req["risk"],
-            "decision": "approved_by_human",
-            "source": permissions.get_source(),
-            "requested_via": req["source"] or "unknown",
-            "approver": reviewer,
-            "request_id": req["id"],
-            "outcome": "ok" if status == "executed" else "error",
-            "result": result,
-        }
-    )
     print(f"\nRequest #{req['id']} {status}: {_fmt(result)}")
 
 
 def cmd_deny(args) -> None:
     req = _load(args.id)
-    reviewer = getpass.getuser()
-    if not store.deny_request(req["id"], reviewer, args.reason or "denied by reviewer"):
-        print(f"Request #{req['id']} is already {req['status']}; nothing to do.")
+    try:
+        review.deny(req, getpass.getuser(), args.reason or "denied by reviewer")
+    except review.ReviewError as e:
+        print(e.message)
         return
-    permissions.log_event(
-        {
-            "timestamp": store._now(),
-            "tool": req["tool"],
-            "risk": req["risk"],
-            "decision": "denied_by_human",
-            "source": permissions.get_source(),
-            "requested_via": req["source"] or "unknown",
-            "approver": reviewer,
-            "request_id": req["id"],
-            "reason": args.reason or "denied by reviewer",
-        }
-    )
     print(f"Request #{req['id']} denied.")
 
 

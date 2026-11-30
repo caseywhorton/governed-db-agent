@@ -8,13 +8,20 @@ Endpoints
     GET  /me       who the token belongs to
     POST /chat     send a plain-English message to the agent (needs a bearer token)
 
+  Approver tokens only (analysts get 403):
+    GET  /approvals               list requests, filter with ?status=pending (default), approved, denied, executed, failed or all
+    GET  /approvals/{id}          one request, with a fresh preview if it is still pending
+    POST /approvals/{id}/approve  run the request (once) and record who approved it
+    POST /approvals/{id}/deny     refuse it, with an optional reason
+
 The service holds the database and model credentials; clients only ever hold an API token.
 Every request runs as a named user, and that name is written to the audit log and attached
 to the Langfuse trace. What the agent may do is unchanged: every tool call still passes
 through permissions.py and, on Postgres, the database's own permissions.
 
-Stage 1 limits (see the README): one shared database login, so the database does not yet
-know which user is asking; static tokens; no rate limiting; no chat history.
+Limits (see the README): one shared database login, so the database does not yet know which
+person is asking or approving (only the audit log does); static tokens; no rate limiting; no chat
+history; an approver can approve a request they caused themselves.
 """
 
 import logging
@@ -26,6 +33,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 import permissions
+import review
 
 from .auth import User, authenticate, load_tokens
 from .results import pending_request_ids
@@ -73,6 +81,21 @@ def current_user(
     return user
 
 
+def approver(user: User = Depends(current_user)) -> User:
+    """Only approver tokens may review requests. Analysts can file them (through the agent), never settle them."""
+    if user.role != "approver":
+        raise HTTPException(status_code=403, detail="This action needs an approver token.")
+    return user
+
+
+def _review(call):
+    """Run a review step, turning its refusals into HTTP errors."""
+    try:
+        return call()
+    except review.ReviewError as e:
+        raise HTTPException(status_code=e.status, detail=e.message)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
 
@@ -114,3 +137,50 @@ def chat(body: ChatRequest, user: User = Depends(current_user), run=Depends(get_
         user=user.name,
         pending_approvals=pending_request_ids(out.get("tool_outputs")),
     )
+
+
+STATUSES = ("pending", "approved", "denied", "executed", "failed", "all")
+
+
+class DenyRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@app.get("/approvals")
+def list_approvals(status: str = "pending", user: User = Depends(approver)):
+    if status not in STATUSES:
+        raise HTTPException(status_code=422, detail=f"status must be one of: {', '.join(STATUSES)}")
+    return {"requests": review.list_requests(None if status == "all" else status)}
+
+
+@app.get("/approvals/{request_id}")
+def get_approval(request_id: int, user: User = Depends(approver)):
+    req = _review(lambda: review.load(request_id))
+    out = review.public(req)
+    if req["status"] == "pending":
+        out["current_preview"] = review.current_preview(req)  # what approving would do right now
+    return out
+
+
+@app.post("/approvals/{request_id}/approve")
+def approve_request(request_id: int, user: User = Depends(approver)):
+    def go():
+        req = review.load(request_id)
+        review.check_can_execute(req)  # re-runs the preview on today's data first
+        with permissions.acting_as(user.name):
+            status, result = review.approve(req, user.name)
+        return {"id": request_id, "status": status, "approver": user.name, "result": result}
+
+    return _review(go)
+
+
+@app.post("/approvals/{request_id}/deny")
+def deny_request(request_id: int, body: DenyRequest | None = None, user: User = Depends(approver)):
+    reason = (body.reason if body and body.reason else None) or "denied by reviewer"
+
+    def go():
+        req = review.load(request_id)
+        review.deny(req, user.name, reason)
+        return {"id": request_id, "status": "denied", "approver": user.name, "reason": reason}
+
+    return _review(go)
