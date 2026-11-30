@@ -169,6 +169,52 @@ class TestReview(ApprovalCase):
         self.assertFalse(result["ok"])
         self.assertEqual(review.load(rid)["status"], "failed")
 
+    def test_the_requester_is_recorded_from_the_acting_user(self):
+        with permissions.acting_as("alice"):
+            rid = self.file_request()
+        self.assertEqual(review.load(rid)["requester"], "alice")
+        self.assertEqual(review.public(review.load(rid))["requester"], "alice")
+        self.assertIsNone(review.load(self.file_request())["requester"])  # no named user
+
+    def test_nobody_can_approve_a_request_they_caused(self):
+        with permissions.acting_as("carol"):
+            rid = self.file_request()
+        for reviewer in ("carol", "Carol", "CAROL"):
+            with self.subTest(reviewer):
+                with self.assertRaises(review.ReviewError) as caught:
+                    review.approve(review.load(rid), reviewer)
+                self.assertEqual(caught.exception.status, 403)
+                with self.assertRaises(review.ReviewError):
+                    review.check_can_execute(review.load(rid), reviewer)
+        self.assertEqual((review.load(rid)["status"], EXECUTED), ("pending", []))
+
+    def test_someone_else_can_approve_it(self):
+        with permissions.acting_as("carol"):
+            rid = self.file_request()
+        req = review.load(rid)
+        review.check_can_execute(req, "bob")
+        self.assertEqual(review.approve(req, "bob")[0], "executed")
+
+    def test_the_requester_may_withdraw_their_own_request(self):
+        with permissions.acting_as("carol"):
+            rid = self.file_request()
+        review.deny(review.load(rid), "carol", "changed my mind")
+        self.assertEqual(review.load(rid)["status"], "denied")
+
+    def test_a_queue_from_before_the_requester_column_is_upgraded(self):
+        import sqlite3
+        old = sqlite3.connect(approval_store.DB_PATH)
+        old.execute("CREATE TABLE approval_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,"
+                    " tool TEXT NOT NULL, risk TEXT NOT NULL, args TEXT NOT NULL, kwargs TEXT NOT NULL, preview TEXT,"
+                    " status TEXT NOT NULL DEFAULT 'pending', reviewer TEXT, reviewed_at TEXT, result TEXT, source TEXT)")
+        old.execute("INSERT INTO approval_requests (created_at, tool, risk, args, kwargs, status) "
+                    "VALUES ('2026-01-01T00:00:00', 'dummy_delete', 'HIGH', '[\"old\"]', '{}', 'pending')")
+        old.commit()
+        old.close()
+        req = review.load(1)  # opening the queue adds the column
+        self.assertIsNone(req["requester"])
+        review.check_can_execute(req, "bob")  # old rows have no requester, so nothing to refuse
+
     def test_unknown_request_is_a_404(self):
         with self.assertRaises(review.ReviewError) as caught:
             review.load(9999)
@@ -463,6 +509,20 @@ class TestApprovalEndpoints(ApprovalCase):
         self.assertEqual(response.status_code, 409)
         self.assertIn("The rows are gone.", response.json()["detail"])
         self.assertEqual((review.load(rid)["status"], EXECUTED), ("pending", []))
+
+    def test_an_approver_cannot_approve_their_own_request(self):
+        with permissions.acting_as("bob"):  # Bob is an approver, and here he is also the one asking
+            rid = self.file_request()
+        response = self.call("post", f"/approvals/{rid}/approve")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual((review.load(rid)["status"], EXECUTED), ("pending", []))
+        self.assertEqual(self.call("get", f"/approvals/{rid}").json()["requester"], "bob")
+
+    def test_an_approver_can_approve_a_request_someone_else_caused(self):
+        with permissions.acting_as("alice"):
+            rid = self.file_request()
+        response = self.call("post", f"/approvals/{rid}/approve")
+        self.assertEqual((response.status_code, response.json()["status"]), (200, "executed"))
 
     def test_an_approver_can_deny_with_or_without_a_reason(self):
         one, two = self.file_request(item="a"), self.file_request(item="b")

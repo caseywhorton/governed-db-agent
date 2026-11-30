@@ -41,6 +41,8 @@ def _print_request(req: dict) -> None:
     print(f"Request #{req['id']}  [{req['status']}]")
     print(f"  Filed:    {req['created_at']}")
     print(f"  Source:   {req['source'] or 'unknown'}")
+    if req.get("requester"):
+        print(f"  Asked by: {req['requester']}")
     print(f"  Tool:     {req['tool']} ({req['risk']} risk)")
     print(f"  Args:     {req['args']}")
     print(f"  Kwargs:   {req['kwargs']}")
@@ -82,6 +84,12 @@ def cmd_approve(args) -> None:
         return
     if req["tool"] not in permissions.REGISTRY:
         print(f"Unknown tool '{req['tool']}'; cannot execute.")
+        sys.exit(1)
+
+    try:
+        review.refuse_self_approval(req, getpass.getuser())
+    except review.ReviewError as e:
+        print(e.message)
         sys.exit(1)
 
     call_args = json.loads(req["args"])

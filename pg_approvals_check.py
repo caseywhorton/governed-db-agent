@@ -22,7 +22,9 @@ os.environ.setdefault("LANGFUSE_SECRET_KEY", "sk-lf-check")
 import psycopg  # noqa: E402
 
 import approval_store as store  # noqa: E402
+import permissions  # noqa: E402
 import pg_delete  # noqa: E402
+import review  # noqa: E402
 import tools  # noqa: E402
 from pg_conn import connect  # noqa: E402
 
@@ -67,6 +69,21 @@ report("delete_records files a pending request and deletes nothing",
        r.get("status") == "pending_approval" and isinstance(r.get("request_id"), int), r)
 if r.get("request_id"):
     FILED.append(r["request_id"])
+
+# A request filed on behalf of a named person records who asked, and that person cannot approve it.
+with permissions.acting_as("check-user"):
+    mine = tools.delete_records("transactions", {"flagged": 1})
+if mine.get("request_id"):
+    FILED.append(mine["request_id"])
+saved = store.get_request(mine["request_id"]) if mine.get("request_id") else None
+report("the requester is recorded with the request", saved and saved["requester"] == "check-user", saved)
+try:
+    review.approve(saved, "check-user")
+    refused_self = False
+except review.ReviewError as exc:
+    refused_self = exc.status == 403
+report("the person who asked cannot approve it", refused_self)
+report("...and it is still pending", saved and store.get_request(saved["id"])["status"] == "pending")
 refused("agent", "agent cannot read the approval queue", "SELECT * FROM approvals.requests")
 refused("agent", "agent cannot read the queue by column either", "SELECT status FROM approvals.requests")
 refused("agent", "agent cannot approve its own request", "UPDATE approvals.requests SET status = 'approved'")

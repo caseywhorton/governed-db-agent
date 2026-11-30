@@ -1,7 +1,7 @@
 """approval_store_pg.py: the approval queue as a Postgres table (approvals.requests).
 
 Who can do what is decided by Postgres grants, not by this file:
-    agent     INSERT of (tool, risk, args, kwargs, preview, source) and nothing else. It cannot
+    agent     INSERT of (tool, risk, args, kwargs, preview, source, requester) and nothing else. It cannot
               set status, cannot read the table, cannot update or delete a row.
     reviewer  SELECT, and UPDATE of status/reviewer/reviewed_at/result. Nothing is ever deleted.
 
@@ -28,14 +28,14 @@ def _row(r: dict) -> dict:
     return r
 
 
-def create_request(tool, risk, args, kwargs, preview, source="unknown") -> int:
+def create_request(tool, risk, args, kwargs, preview, source="unknown", requester=None) -> int:
     """File a pending request as the AGENT identity. Returns its id."""
     conn = connect("agent")
     try:
         conn.execute("SET TRANSACTION READ WRITE")
         row = conn.execute(
-            "INSERT INTO approvals.requests (tool, risk, args, kwargs, preview, source) "
-            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            "INSERT INTO approvals.requests (tool, risk, args, kwargs, preview, source, requester) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (
                 tool,
                 risk,
@@ -43,6 +43,7 @@ def create_request(tool, risk, args, kwargs, preview, source="unknown") -> int:
                 json.dumps(kwargs, default=str),
                 json.dumps(preview, default=str) if preview is not None else None,
                 source,
+                requester,
             ),
         ).fetchone()
         conn.commit()

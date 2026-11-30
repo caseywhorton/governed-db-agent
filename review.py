@@ -51,6 +51,7 @@ def public(req: dict) -> dict:
         "kwargs": _loads(req["kwargs"]),
         "preview": _loads(req["preview"]),
         "requested_via": req["source"] or "unknown",
+        "requester": req.get("requester"),
         "reviewer": req["reviewer"],
         "reviewed_at": req["reviewed_at"],
         "result": _loads(req["result"]),
@@ -79,8 +80,21 @@ def current_preview(req: dict):
         return {"ok": False, "error": f"Preview failed: {type(e).__name__}"}
 
 
-def check_can_execute(req: dict):
+def refuse_self_approval(req: dict, reviewer: str) -> None:
+    """The person who caused a request may not approve it (they may still deny it, which withdraws it).
+
+    Only as strong as the names are: the requester is the user the service recorded when the
+    agent filed the request, and the reviewer is the token owner or the terminal user. Requests
+    with no named requester (older rows, or filed outside the service) are not checked."""
+    requester = req.get("requester")
+    if requester and reviewer and requester.casefold() == reviewer.casefold():
+        raise ReviewError(403, "You cannot approve a request you caused. Another approver must review it.")
+
+
+def check_can_execute(req: dict, reviewer: str | None = None):
     """Raise ReviewError unless this request can be approved right now. Returns the fresh preview."""
+    if reviewer is not None:
+        refuse_self_approval(req, reviewer)
     if req["status"] != "pending":
         raise ReviewError(409, f"Request #{req['id']} is already {req['status']}; nothing to do.")
     if req["tool"] not in permissions.REGISTRY:
@@ -116,6 +130,7 @@ def approve(req: dict, reviewer: str):
     twice: the loser gets a 409 and nothing is executed. If the tool raises, the request is
     recorded as failed rather than left half-handled.
     """
+    refuse_self_approval(req, reviewer)  # enforced here too, so no caller can skip it
     if not store.claim_request(req["id"], reviewer):
         raise ReviewError(409, "Someone else handled this request first; nothing was executed.")
     try:

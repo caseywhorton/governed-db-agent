@@ -120,6 +120,7 @@ def _handle_high_risk(fn, risk, preview, args, kwargs, entry):
         kwargs=kwargs,
         preview=preview_result,
         source=get_source(),
+        requester=get_user(),
     )
     entry["decision"] = "pending_approval"
     entry["request_id"] = request_id

@@ -54,15 +54,18 @@ CREATE TABLE IF NOT EXISTS approvals.requests (
   reviewer_role text,
   reviewed_at timestamptz,
   result text,
-  source text
+  source text,
+  requester text
 );
+-- Databases created before the requester column existed.
+ALTER TABLE approvals.requests ADD COLUMN IF NOT EXISTS requester text;
 REVOKE ALL ON SCHEMA approvals FROM PUBLIC;
 GRANT USAGE ON SCHEMA approvals TO governed_analyst, governed_approver;
 REVOKE ALL ON approvals.requests FROM PUBLIC, governed_analyst, governed_approver, governed_agent, governed_reviewer;
 REVOKE ALL ON SEQUENCE approvals.requests_id_seq FROM PUBLIC, governed_analyst, governed_approver;
 -- Agent: file a request and learn its id. Nothing else: it cannot set the status
 -- (column-level INSERT), cannot read the queue, cannot update or delete a row.
-GRANT INSERT (tool, risk, args, kwargs, preview, source) ON approvals.requests TO governed_analyst;
+GRANT INSERT (tool, risk, args, kwargs, preview, source, requester) ON approvals.requests TO governed_analyst;
 GRANT SELECT (id) ON approvals.requests TO governed_analyst;
 GRANT USAGE ON SEQUENCE approvals.requests_id_seq TO governed_analyst;
 -- Reviewer: read the queue and record decisions. Rows are never deleted.

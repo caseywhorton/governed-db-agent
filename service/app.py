@@ -21,7 +21,8 @@ through permissions.py and, on Postgres, the database's own permissions.
 
 Limits (see the README): one shared database login, so the database does not yet know which
 person is asking or approving (only the audit log does); static tokens; no rate limiting; no chat
-history; an approver can approve a request they caused themselves.
+history; a request can be approved by anyone but its requester,
+but that rests on the names the service records, not on the database.
 """
 
 import logging
@@ -166,7 +167,7 @@ def get_approval(request_id: int, user: User = Depends(approver)):
 def approve_request(request_id: int, user: User = Depends(approver)):
     def go():
         req = review.load(request_id)
-        review.check_can_execute(req)  # re-runs the preview on today's data first
+        review.check_can_execute(req, user.name)  # refuses self-approval; re-runs the preview on today's data
         with permissions.acting_as(user.name):
             status, result = review.approve(req, user.name)
         return {"id": request_id, "status": status, "approver": user.name, "result": result}

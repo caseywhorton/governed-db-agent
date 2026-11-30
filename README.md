@@ -86,7 +86,7 @@ Everything in the data is synthetic, and `.env` is never committed.
 | Hostile-SQL tests run against Postgres (56 tests in `test_guardrails_pg.py`, including statements sent straight to the database with every text rule bypassed) | Done |
 | Postgres checks and hostile tests run in GitHub Actions on every push | Done |
 | API service, stage 1: bearer-token login, `POST /chat`, every request attributed to a named user in the audit log and traces (`service/`, `test_service.py`) | Done |
-| API service, stage 2: approver-only endpoints to list, approve and deny requests, sharing one set of review rules with the command-line tool (`review.py`) | Done |
+| API service, stage 2: approver-only endpoints to list, approve and deny requests, and no approving a request you caused, sharing one set of review rules with the command-line tool (`review.py`) | Done |
 | API service, next stages: approval endpoints, per-user workspaces, per-person reviewers | Planned |
 | Per-user workspace schemas (needs real user identity) | Planned |
 | Deployment | Planned (optional) |
@@ -358,9 +358,9 @@ curl -s -X POST localhost:8000/approvals/13/deny -H "Authorization: Bearer $BOB"
 curl -s -X POST localhost:8000/approvals/13/approve -H "Authorization: Bearer $BOB"
 ```
 
-An analyst token gets a 403 on every one of these, so the person who asks and the person who approves are different tokens. Approving re-runs the preview against today's data and refuses (409) if the request can no longer be carried out; the request is claimed atomically, so a second approval, or two at once, executes it only once; and the audit entry records the approver's name. The command-line tool and the endpoints share the same rules (`review.py`).
+An analyst token gets a 403 on every one of these, so analysts can ask but never decide. Each request records the user it was filed for (`requester`), and approving your own request is refused with a 403, even when you hold an approver token (a requester may still deny, which withdraws it). Approving re-runs the preview against today's data and refuses (409) if the request can no longer be carried out; the request is claimed atomically, so a second approval, or two at once, executes it only once; and the audit entry records the approver's name. The command-line tool and the endpoints share the same rules (`review.py`).
 
-The service deliberately stops short of the following. It uses one database login for everyone, so the database does not yet know which user is asking or approving; the application records the name. An approver can approve a request they caused themselves, because requests do not yet record who asked. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. The next stages add per-user workspaces and per-person reviewers.
+The service deliberately stops short of the following. It uses one database login for everyone, so the database does not yet know which user is asking or approving; the application records the name. The self-approval rule rests on the names the service records, not on the database: the agent's login writes the `requester` value, and one shared reviewer login decides every request, so the database cannot yet check who is who (per-person reviewers close that). Requests filed outside the service have no requester and are not checked. Tokens are a static list with no expiry or rotation, and there is no rate limiting or chat history. The next stages add per-user workspaces and per-person reviewers.
 
 ### Run in Docker
 
@@ -438,6 +438,7 @@ On Postgres the database itself enforces the rules. The same governed tools run 
    docker compose exec -T db psql -U governed -d governed -v ON_ERROR_STOP=1 -v agent_password="$POSTGRES_AGENT_PASSWORD" -v reviewer_password="$POSTGRES_REVIEWER_PASSWORD" -P pager=off < sql/postgres_roles.sql
    docker compose exec -T db psql -U governed -d governed -P pager=off < sql/postgres_roles_verify.sql
    ```
+   The roles script is safe to re-run on an existing database. After pulling a version that adds a column to the approval queue (the `requester` column was added this way), run the same `psql` line again to upgrade it.
    The verify script prints PASS or FAIL for 13 checks proving Postgres refuses restricted columns (including in `WHERE` and `SELECT *`), writes by the analyst, and deletes on `customer_profiles`.
 4. Install the driver and run the checks:
    ```bash

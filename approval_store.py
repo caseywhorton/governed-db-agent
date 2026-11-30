@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     reviewer TEXT,
     reviewed_at TEXT,
     result TEXT,
-    source TEXT
+    source TEXT,
+    requester TEXT
 )
 """
 
@@ -43,6 +44,9 @@ def _connect() -> sqlite3.Connection:
     if "source" not in columns:
         conn.execute("ALTER TABLE approval_requests ADD COLUMN source TEXT")
         conn.commit()
+    if "requester" not in columns:
+        conn.execute("ALTER TABLE approval_requests ADD COLUMN requester TEXT")
+        conn.commit()
     return conn
 
 
@@ -51,14 +55,16 @@ def _now() -> str:
 
 
 def create_request(
-    tool: str, risk: str, args: list, kwargs: dict, preview, source: str = "unknown"
+    tool: str, risk: str, args: list, kwargs: dict, preview, source: str = "unknown",
+    requester: str | None = None,
 ) -> int:
-    """File a new pending request and return its id."""
+    """File a new pending request and return its id. `requester` is the person on whose behalf
+    the agent asked (None when there is no named user); they may not approve it themselves."""
     with closing(_connect()) as conn:
         cur = conn.execute(
             "INSERT INTO approval_requests "
-            "(created_at, tool, risk, args, kwargs, preview, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(created_at, tool, risk, args, kwargs, preview, source, requester) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 _now(),
                 tool,
@@ -67,6 +73,7 @@ def create_request(
                 json.dumps(kwargs, default=str),
                 json.dumps(preview, default=str) if preview is not None else None,
                 source,
+                requester,
             ),
         )
         conn.commit()
