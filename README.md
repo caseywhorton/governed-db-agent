@@ -51,6 +51,10 @@ Everything in the data is synthetic, and `.env` is never committed.
 
 ## See it work
 
+![Alice asks the agent to delete a customer, the agent files a request instead, and Bob reviews it](img/demo.gif)
+
+The recording above is `bash demo.sh`.
+
 `bash demo.sh` runs a guided session against the HTTP API, and pauses at each step so you can record it. It starts its own server with two throwaway users (Alice, an analyst, and Bob, an approver) and stops it afterwards. It needs the virtual environment, a model key in `.env`, and port 8000 free.
 
 1. Alice asks an ordinary question in plain English and gets an answer.
