@@ -2,18 +2,18 @@
 
 [![tests](https://github.com/caseywhorton/governed-db-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/caseywhorton/governed-db-agent/actions/workflows/tests.yml)
 
-An LLM agent with database access, wrapped in the governance controls that agent systems need before they can be trusted: tiered permissions, human approval for destructive actions, column-level protection of personal data, and a full audit trail.
+An LLM agent with database access, wrapped in the governance controls that an agent systems need before it can be trusted. Controls include tiered permissions, human approval for destructive actions, column-level protection of personal data, and a full audit trail.
 
-The agent itself is deliberately simple.
+The agent itself is simple. 
 
-The governance layer around it is the point of the project.
+This project focuses on a governance layer that protects the database from actions taken by an agent.
 
 ## Why this exists
 
-Giving an agent database access is easy. Giving it access safely is the hard part. This project explores a practical pattern:
+This project exists to demonstrate protecting a database from unintended consequences of allowing an agent access. The protections follow a predictable pattern.
 
 - Classify every tool by **risk level** (read, transform, destroy)
-- Enforce limits **in code**, not in a prompt the model could ignore
+- Enforce limits **in code** so a model cannot ignore it
 - Restrict personal-data columns **in the database engine**, so aliases, CTEs, and `SELECT *` cannot hide them
 - Let analysts do real multi-step work (scratch tables, saved results) without ever touching the source data
 - Require **human approval** before anything irreversible runs
